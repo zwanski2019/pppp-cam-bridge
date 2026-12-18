@@ -1,34 +1,48 @@
 # PPPP Cam Bridge
 
-**Connect, recover lost Device IDs, stream live video, control PTZ, and provision Wi-Fi on budget PPPP/Beken IP cameras (`PTZA`, `PTZD`, `FTYC`, `BATE`, A9/X5) locally from Linux — without dropping your internet connection and without touching any proprietary cloud app.**
+**Connect, recover lost Device IDs + QR codes, stream live MJPEG video & G.711 audio, record MP4 clips, control PTZ, and provision Wi-Fi on budget PPPP IP cameras (`PTZA`, `PTZD`, `FTYC`, `BATE`, `DGOK`, `DGOA`, A9/X5) locally from Linux — without dropping your internet connection and without touching any proprietary cloud app.**
 
-Zero external Python dependencies (Python 3.9+ standard library only).
+**Zero external Python dependencies** (Python 3.9–3.14+ standard library only; optional `ffmpeg` enables direct H.264 MP4 recording with automatic `.mjpeg` fallback).
 
 ---
 
 ## Why This Exists
 
-Budget Wi-Fi PTZ and mini IP cameras (sold under dozens of white-label brands using apps like *YsxLite*, *FtyCamPro*, *HDWifiCamPro*, or *iWFCam*) have four recurring pain points:
+Budget Wi-Fi PTZ and mini IP cameras (sold under dozens of white-label brands using apps like *YsxLite*, *FtyCamPro*, *HDWiFiCamPro*, or *iWFCam*) have four recurring pain points:
 
-1. **Lost carton / unknown Device ID:** You don't know the `XXXX-######-XXXXX` P2P UID or which app works with it.
+1. **Lost carton / unknown Device ID & app:** You don't know the `XXXX-######-XXXXX` P2P UID, the QR code, or which mobile app matches your firmware prefix.
 2. **Connecting to the camera's hotspot kills your internet:** Joining the camera's open AP normally disconnects your laptop from your router.
 3. **Stateful firewalls silently break discovery:** PPPP cameras listen for `LAN_SEARCH` on UDP `32108` but reply from a **random high UDP source port** (e.g. `51979`). Standard tools silently time out under `ufw`, `firewalld`, or `nftables`.
-4. **Forced cloud apps:** Setting up Wi-Fi or viewing live video normally requires registering with an unverified mobile app.
-
-**PPPP Cam Bridge** solves all four:
-
-- **Zero-downtime dual-Wi-Fi bridge (`wifi-up` / `wifi-down`):** On adapters that support dual-STA concurrency (e.g. modern Intel `iwlwifi` AX200/AX210/BE200), creates an unmanaged virtual interface (`wlan_cam`), connects to the camera's 2.4 GHz AP while keeping your primary Wi-Fi on 5 GHz internet, and acquires a DHCP address via raw sockets without touching your default route or DNS.
-- **Firewall-safe discovery:** Catches the camera's random-port `PUNCH_PKT` reply via a brief `AF_PACKET` listener when run with `sudo` (`CAP_NET_RAW`), then immediately completes the handshake over a regular UDP socket — opening a normal stateful conntrack entry without modifying any `ufw`/`nftables` rules.
-- **Local browser console (`serve`):** Live MJPEG stream (`/stream.mjpg`), JPEG snapshots (`/snapshot.jpg`), hold-to-move PTZ D-pad + keyboard arrows, resolution/flip/light/IR controls, clock sync, Device ID copy, and 2.4 GHz home Wi-Fi provisioning directly from your browser.
+4. **Forced cloud apps:** Viewing live video, listening to audio, recording, or configuring home Wi-Fi normally requires registering with an unverified mobile app.
 
 ---
 
-## Requirements
+## Feature Highlights (v0.2.0)
 
-- **Linux** with Python 3.9+
-- `iw`, `ip` (`iproute2`), and `nmcli` (NetworkManager) for the dual-Wi-Fi bridge
-- For simultaneous internet + camera AP connection: a Wi-Fi card advertising `#{ managed } <= 2` and `#channels <= 2` in `iw list` (check with `pppp-cam-bridge check`)
-- `sudo` for creating the virtual Wi-Fi interface and firewall-safe raw discovery (not required if the camera is already on your LAN and UDP replies aren't blocked)
+- **Zero-downtime dual-Wi-Fi bridge (`wifi-up` / `wifi-down`):** On adapters supporting dual-STA concurrency (e.g. Intel `iwlwifi` AX200/AX210/BE200), creates an unmanaged virtual interface (`wlan_cam`), connects to the camera's 2.4 GHz AP while keeping your primary 5 GHz internet intact, and acquires DHCP via raw sockets without touching routes or DNS.
+- **Zero-config LAN & multi-camera discovery (`discover`):** Automatically finds all PPPP cameras across active LAN and bridge interfaces (`--camera-ip auto` is the default).
+- **Firewall-safe discovery:** Catches the camera's random-port `PUNCH_PKT` reply via a brief `AF_PACKET` listener when run with `sudo` (`CAP_NET_RAW`), then completes the handshake over a regular UDP socket — opening a normal conntrack entry without modifying any `ufw`/`nftables` rules.
+- **Binary + JSON auto-detection:** Supports both Binary PPPP (`PTZA`, `PTZD`, `FTYC`, `BATE`, `TBAT`) and JSON PPPP (`DGOK`, `DGOA`, `DGB`, `DBG`) cameras, automatically identifying the matching companion mobile app (*YsxLite* vs *FtyCamPro* vs *HDWiFiCamPro*).
+- **Full Browser Console (`serve`):**
+  - Live **MJPEG video** (`/stream.mjpg`) with FPS/frame-size HUD, resolution & orientation controls, fullscreen, and **Brightness / Contrast / Saturation / Sharpness** image sliders
+  - On-demand **Live 8 kHz G.711 Audio** (`/audio.wav` — pure-Python A-law & μ-law decoder, works on Python 3.13/3.14 without `audioop`, supports both DRW Channel 2 and FTYC muxed Channel 1 audio)
+  - **Local MP4 Recording & Snapshot Gallery** (H.264 MP4 via `ffmpeg` or raw `.mjpeg` fallback, browse/download/delete right in the UI)
+  - **PTZ Control & Patrol** (hold-to-move D-pad, horizontal/vertical patrol sweeps, Center, WASD + Arrow keys + Space to stop)
+  - **Motion Activity Telemetry** (lightweight zero-dependency frame-delta activity score + event log)
+  - **Lost-Box QR Code Generator** (pure-Python ISO/IEC 18004 SVG & terminal QR codes for mobile app pairing AND `--lan` phone Safari viewing!)
+  - **Local 2.4 GHz Home Wi-Fi Provisioning** (move the camera onto your router directly over PPPP with zero cloud app)
+  - **Home Assistant / VLC / ffplay Integration Tab** (copy-ready stream URLs & YAML config)
+
+---
+
+## Supported Camera Families
+
+| UID Prefix | Protocol | Default Login | Companion Mobile App |
+| --- | --- | --- | --- |
+| `PTZA`, `PTZD`, `PTZ`, `PIZ` | Binary PPPP | `admin` / `admin` | **YsxLite** *(alt: FtyCamPro)* |
+| `FTYC`, `FTZ` | Binary PPPP | `admin` / `admin` | **FtyCamPro** *(alt: YsxLite)* |
+| `BATE`, `BATC`, `TBAT` | Binary PPPP | `admin` / `admin` | **YsxLite** / **FtyCamPro** |
+| `DGOK`, `DGOA`, `DGB`, `DBG` | JSON PPPP | `admin` / `6666` | **HDWiFiCamPro** *(alt: LookCam)* |
 
 ---
 
@@ -38,86 +52,97 @@ Budget Wi-Fi PTZ and mini IP cameras (sold under dozens of white-label brands us
 git clone https://github.com/zwanski2019/pppp-cam-bridge.git
 cd pppp-cam-bridge
 
-# 1. Check if your Wi-Fi adapter supports dual-STA concurrency
+# 1. Check if your Wi-Fi adapter supports simultaneous dual-STA mode
 python3 -m pppp_cam_bridge check
 
-# 2. Scan nearby open camera hotspots
+# 2. If camera is already on your home router: auto-discover & open browser console
+sudo python3 -m pppp_cam_bridge serve --open
+
+# 3. If camera is fresh in open AP mode: bridge without losing internet & open console
+sudo python3 -m pppp_cam_bridge serve --auto-wifi --open
+
+# 4. View on your iPhone/Android Safari too (binds 0.0.0.0 + prints scannable QR code)
+sudo python3 -m pppp_cam_bridge serve --lan
+```
+
+### CLI Commands
+
+```bash
+# Discover all PPPP cameras on active LAN & bridge interfaces
+sudo python3 -m pppp_cam_bridge discover
+
+# Scan nearby open Wi-Fi hotspots for unconfigured cameras
 python3 -m pppp_cam_bridge scan
 
-# 3. Connect to the camera AP without losing internet, start the browser console, and open it
-sudo python3 -m pppp_cam_bridge serve --auto-wifi --open
-```
+# Recover lost Device ID, firmware, recommended app, and print a scannable QR code
+sudo python3 -m pppp_cam_bridge info --qr
 
-Then open **http://127.0.0.1:4000/** in your browser!
+# Print a scannable terminal QR code for any UID or URL
+python3 -m pppp_cam_bridge qr PTZA-123456-ABCDE
 
-### Recover a Lost Device ID / Firmware Info Only
+# Capture a single JPEG snapshot from the CLI
+sudo python3 -m pppp_cam_bridge snapshot -o porch.jpg
 
-```bash
+# Record a 15-second MP4/MJPEG clip from the CLI
+sudo python3 -m pppp_cam_bridge record --seconds 15
+
+# Provision the camera onto your 2.4 GHz home Wi-Fi (no mobile app needed)
 sudo python3 -m pppp_cam_bridge wifi-up
-sudo python3 -m pppp_cam_bridge info
-```
-
-Example output:
-
-```text
-Device ID (dashed)  : PTZA-123456-ABCDE
-Device ID (compact) : PTZA123456ABCDE
-Camera Endpoint     : 192.168.238.1:51979
-Authenticated       : True (admin)
-Firmware            : 2.2.15.93
-```
-
-### Move the Camera to Your 2.4 GHz Home Wi-Fi (No Cloud App)
-
-Either use the **Move Camera to Home Wi-Fi** panel in the web UI, or from the CLI:
-
-```bash
 sudo python3 -m pppp_cam_bridge pair --ssid "YOUR_2_4GHZ_WIFI" --wifi-password "YOUR_PASSWORD"
-```
-
-> **Note:** These cameras only support **2.4 GHz** Wi-Fi networks.
-
-### Clean Up the Virtual Interface When Done
-
-```bash
 sudo python3 -m pppp_cam_bridge wifi-down
 ```
 
 ---
 
-## Optional Editable Install
+## Docker & systemd Deployment
+
+### Docker Compose (Always-On Home Server / Raspberry Pi)
 
 ```bash
-pip install --no-build-isolation -e .
-pppp-cam-bridge --help
+docker compose up -d
 ```
+
+Uses `network_mode: host` so UDP `32108` LAN discovery reaches cameras directly, and persists snapshots/recordings in `./media`.
+
+### systemd Service
+
+See [systemd/pppp-cam-bridge.service](systemd/pppp-cam-bridge.service) for a ready-to-use Linux service unit using `AmbientCapabilities=CAP_NET_RAW`.
 
 ---
 
-## HTTP Endpoints
+## HTTP API Reference
 
 When running `serve` (default `http://127.0.0.1:4000`):
 
 | Endpoint | Method | Description |
 | --- | --- | --- |
-| `/` | `GET` | Browser dashboard (live stream, PTZ, Device ID, Wi-Fi setup) |
-| `/stream.mjpg` | `GET` | Live `multipart/x-mixed-replace` MJPEG video stream (works in browsers, VLC, ffplay, Home Assistant) |
-| `/snapshot.jpg` | `GET` | Latest JPEG frame (`?download=1` triggers file download) |
-| `/api/info` | `GET` | JSON camera identity, firmware, FPS, and bridge state |
-| `/api/wifi/scan` | `GET` | Trigger 2.4 GHz Wi-Fi scan on the camera |
-| `/api/ptz` | `POST` | `{"direction": "up|down|left|right|center|stop", "mode": "start|stop|step"}` |
-| `/api/video` | `POST` | `{"resolution": "qvga|vga|hd|fd|ud", "rotate": "normal|h|v|hv"}` |
-| `/api/light` | `POST` | Toggle white fill LED |
-| `/api/ir` | `POST` | Toggle IR cut filter |
+| `/` | `GET` | Full browser console |
+| `/stream.mjpg` | `GET` | Live `multipart/x-mixed-replace` MJPEG video stream (VLC / ffplay / Home Assistant) |
+| `/audio.wav` | `GET` | On-demand live 8 kHz 16-bit PCM WAV stream (decoded from G.711 A-law/μ-law) |
+| `/snapshot.jpg` | `GET` | Latest JPEG frame (`?download=1` downloads, `?save=1` stores in gallery) |
+| `/api/info` | `GET` | JSON device identity, app hint, firmware, FPS, motion score, audio & recording state |
+| `/api/qr.svg` | `GET` | Scannable SVG QR code (`?target=uid`, `?target=url`, or `?data=...`) |
+| `/api/snapshots` | `GET` / `POST` | List saved snapshots or capture a new snapshot into gallery |
+| `/api/snapshots/<name>` | `DELETE` | Delete a saved snapshot |
+| `/api/recordings` | `GET` | List saved MP4/MJPEG recordings & active recorder state |
+| `/api/record/start` | `POST` | Start local recording |
+| `/api/record/stop` | `POST` | Stop & finalize recording |
+| `/api/recordings/<name>` | `DELETE` | Delete a saved recording |
+| `/api/wifi/scan` | `GET` | Scan nearby 2.4 GHz networks from the camera |
+| `/api/wifi/pair` | `POST` | Provision home Wi-Fi (`{"ssid": "...", "password": "...", "channel": 0}`) |
+| `/api/ptz` | `POST` | `{"direction": "up|down|left|right|left_right|up_down|center|stop", "mode": "start|stop|step"}` |
+| `/api/video` | `POST` | Tune `resolution`, `rotate`, `brightness`, `contrast`, `saturation`, `sharpness`, `framerate`, `bitrate` |
+| `/api/audio/codec` | `POST` | Switch live audio decoder (`{"codec": "alaw" | "ulaw"}`) |
+| `/api/motion` | `POST` | Adjust motion alert threshold (`{"threshold": 18}`) |
+| `/api/light` / `/api/ir` | `POST` | Toggle white fill LED / IR cut filter |
 | `/api/sync-clock` | `POST` | Sync camera RTC and timezone to host clock |
-| `/api/wifi/pair` | `POST` | `{"ssid": "...", "password": "...", "channel": 6}` |
 | `/api/reboot` | `POST` | Reboot camera |
 
 ---
 
 ## Protocol Credits & Prior Art
 
-The PPPP Binary protocol command IDs, `xq` byte-rotation cipher, PTZ passthrough framing, and 264-byte Wi-Fi provisioning structures build on the community reverse-engineering work in:
+The PPPP Binary & JSON command tables, `xq` byte-rotation cipher, G.711 codec specs, PTZ passthrough framing, and 264-byte Wi-Fi provisioning structures build on the community reverse-engineering work in:
 
 - [devbis/aiopppp](https://github.com/devbis/aiopppp) & [DevLn/aiopppp](https://github.com/DevLn/aiopppp)
 - [DavidVentura/cam-reverse](https://github.com/DavidVentura/cam-reverse)
@@ -126,10 +151,11 @@ The PPPP Binary protocol command IDs, `xq` byte-rotation cipher, PTZ passthrough
 
 ## Security & Safety Notes
 
-- The web server binds to `127.0.0.1` by default so your camera feed and controls are **not** exposed to the LAN unless you explicitly pass `--host 0.0.0.0`.
+- The web server binds to `127.0.0.1` by default so your camera feed and controls are **not** exposed to the LAN unless you pass `--lan` or `--host 0.0.0.0`.
+- Remember to change your camera's default password (`admin`/`admin` or `admin`/`6666`) after onboarding.
 - Only connect to cameras you own or have explicit authorization to manage.
-- Runtime NetworkManager isolation is written to `/run/NetworkManager/conf.d/` (ephemeral tmpfs — never touches `/etc`) and removed cleanly by `wifi-down`.
+- Runtime NetworkManager isolation is written to `/run/NetworkManager/conf.d/` (ephemeral tmpfs — never touches `/etc`) and cleaned up by `wifi-down`.
 
 ## License
 
-MIT
+MIT — see [LICENSE](LICENSE).

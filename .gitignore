@@ -5,3 +5,7 @@ dist/
 build/
 .venv/
 .pytest_cache/
+media/
+*.jpg
+*.mp4
+*.mjpeg

@@ -6,11 +6,11 @@
   <title>PPPP Cam Bridge — Local Camera Console</title>
   <style>
     :root {
-      --bg: #0b0e14;
-      --panel: #131822;
-      --panel-2: #19202e;
-      --border: #253045;
-      --text: #e7edf7;
+      --bg: #0a0d12;
+      --panel: #121721;
+      --panel-2: #192130;
+      --border: #253147;
+      --text: #e8eef8;
       --muted: #8b9bb4;
       --accent: #3b82f6;
       --accent-hover: #2563eb;
@@ -48,6 +48,15 @@
       font-size: 15px;
       letter-spacing: 0.2px;
     }
+    .version-pill {
+      font-family: var(--mono);
+      font-size: 11px;
+      padding: 2px 7px;
+      border-radius: 6px;
+      background: rgba(59, 130, 246, 0.16);
+      color: #93c5fd;
+      border: 1px solid rgba(59, 130, 246, 0.35);
+    }
     .dot {
       width: 10px;
       height: 10px;
@@ -57,12 +66,7 @@
     }
     .dot.live { background: var(--ok); color: var(--ok); }
     .dot.err { background: var(--danger); color: var(--danger); }
-    .badges {
-      display: flex;
-      gap: 8px;
-      flex-wrap: wrap;
-      align-items: center;
-    }
+    .badges { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
     .badge {
       font-family: var(--mono);
       font-size: 12px;
@@ -75,17 +79,18 @@
     .badge strong { color: var(--text); }
     main {
       display: grid;
-      grid-template-columns: minmax(0, 1fr) 360px;
+      grid-template-columns: minmax(0, 1fr) 390px;
       gap: 16px;
       padding: 16px 20px 24px;
       flex: 1;
-      max-width: 1520px;
+      max-width: 1600px;
       width: 100%;
       margin: 0 auto;
     }
-    @media (max-width: 980px) {
+    @media (max-width: 1040px) {
       main { grid-template-columns: 1fr; }
     }
+    .left-col { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
     .stage {
       background: #06080c;
       border: 1px solid var(--border);
@@ -96,7 +101,6 @@
     }
     .viewport {
       position: relative;
-      flex: 1;
       min-height: 420px;
       display: flex;
       align-items: center;
@@ -106,7 +110,7 @@
     .viewport img {
       width: 100%;
       height: 100%;
-      max-height: 76vh;
+      max-height: 70vh;
       object-fit: contain;
       display: block;
     }
@@ -115,19 +119,32 @@
       top: 12px;
       left: 12px;
       display: flex;
-      gap: 8px;
+      gap: 7px;
+      flex-wrap: wrap;
       pointer-events: none;
     }
     .hud span {
-      background: rgba(11, 14, 20, 0.78);
+      background: rgba(10, 13, 18, 0.8);
       backdrop-filter: blur(6px);
-      border: 1px solid rgba(255,255,255,0.1);
+      border: 1px solid rgba(255, 255, 255, 0.12);
       padding: 4px 9px;
       border-radius: 6px;
       font-family: var(--mono);
       font-size: 12px;
       color: #d6e2f5;
     }
+    .hud span.rec {
+      background: rgba(239, 68, 68, 0.28);
+      border-color: rgba(239, 68, 68, 0.7);
+      color: #fecaca;
+      animation: pulse 1.2s infinite;
+    }
+    .hud span.motion-hot {
+      background: rgba(245, 158, 11, 0.25);
+      border-color: rgba(245, 158, 11, 0.7);
+      color: #fde68a;
+    }
+    @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.45; } }
     .toolbar {
       display: flex;
       align-items: center;
@@ -138,17 +155,45 @@
       border-top: 1px solid var(--border);
       flex-wrap: wrap;
     }
-    .toolbar-group {
+    .toolbar-group { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    .audio-bar {
       display: flex;
-      gap: 8px;
-      flex-wrap: wrap;
       align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 10px 14px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      flex-wrap: wrap;
     }
-    .sidebar {
-      display: flex;
-      flex-direction: column;
-      gap: 14px;
+    .audio-bar audio { height: 34px; flex: 1; min-width: 220px; }
+    .sidebar { display: flex; flex-direction: column; gap: 14px; }
+    .tabs {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 6px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 5px;
     }
+    .tabs button {
+      padding: 7px 6px;
+      font-size: 12px;
+      border-radius: 7px;
+      background: transparent;
+      border-color: transparent;
+      color: var(--muted);
+    }
+    .tabs button.active {
+      background: var(--panel-2);
+      border-color: var(--border);
+      color: var(--text);
+      font-weight: 600;
+    }
+    .tab-pane { display: none; flex-direction: column; gap: 14px; }
+    .tab-pane.active { display: flex; }
     .card {
       background: var(--panel);
       border: 1px solid var(--border);
@@ -157,10 +202,13 @@
     }
     .card h2 {
       margin: 0 0 10px;
-      font-size: 13px;
+      font-size: 12px;
       text-transform: uppercase;
       letter-spacing: 0.8px;
       color: var(--muted);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
     }
     .uid-box {
       display: flex;
@@ -170,17 +218,17 @@
       background: var(--bg);
       border: 1px solid var(--border);
       border-radius: 8px;
-      padding: 9px 11px;
+      padding: 8px 10px;
       font-family: var(--mono);
-      font-size: 14px;
+      font-size: 13px;
       font-weight: 600;
       margin-bottom: 8px;
     }
     .kv {
       display: grid;
-      grid-template-columns: 110px 1fr;
+      grid-template-columns: 112px 1fr;
       gap: 5px 8px;
-      font-size: 13px;
+      font-size: 12.5px;
     }
     .kv .k { color: var(--muted); }
     .kv .v { font-family: var(--mono); color: var(--text); word-break: break-all; }
@@ -188,8 +236,8 @@
       display: grid;
       grid-template-columns: repeat(3, 1fr);
       gap: 8px;
-      max-width: 240px;
-      margin: 6px auto 10px;
+      max-width: 230px;
+      margin: 4px auto 10px;
     }
     button, select, input {
       font-family: inherit;
@@ -198,69 +246,112 @@
       background: var(--panel-2);
       border: 1px solid var(--border);
       border-radius: 8px;
-      padding: 8px 11px;
+      padding: 7px 10px;
       transition: background 0.12s, border-color 0.12s, transform 0.06s;
     }
-    button {
-      cursor: pointer;
-      user-select: none;
-      font-weight: 500;
-    }
-    button:hover { background: #222c40; border-color: #3a4c6e; }
+    button { cursor: pointer; user-select: none; font-weight: 500; }
+    button:hover { background: #222d42; border-color: #3a4d70; }
     button:active { transform: scale(0.97); }
-    button.primary {
-      background: var(--accent);
-      border-color: var(--accent);
-      color: #fff;
-    }
+    button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
     button.primary:hover { background: var(--accent-hover); }
     button.danger {
-      background: rgba(239, 68, 68, 0.14);
+      background: rgba(239, 68, 68, 0.15);
       border-color: rgba(239, 68, 68, 0.45);
       color: #fca5a5;
     }
-    button.danger:hover { background: rgba(239, 68, 68, 0.25); }
-    .dpad button {
-      height: 44px;
-      font-size: 15px;
-      display: flex;
-      align-items: center;
-      justify-content: center;
+    button.danger:hover { background: rgba(239, 68, 68, 0.28); }
+    button.recording {
+      background: #dc2626;
+      border-color: #ef4444;
+      color: #fff;
     }
-    .btn-grid {
+    .dpad button { height: 42px; font-size: 15px; display: flex; align-items: center; justify-content: center; }
+    .btn-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .slider-row {
       display: grid;
-      grid-template-columns: 1fr 1fr;
+      grid-template-columns: 88px 1fr 34px;
+      align-items: center;
       gap: 8px;
+      margin-bottom: 8px;
+      font-size: 12.5px;
     }
-    .wifi-list {
-      max-height: 150px;
+    .slider-row input[type="range"] { padding: 0; accent-color: var(--accent); }
+    .slider-row span.val { font-family: var(--mono); text-align: right; color: var(--muted); }
+    .list-box {
+      max-height: 220px;
       overflow-y: auto;
       display: flex;
       flex-direction: column;
       gap: 6px;
-      margin: 10px 0;
+      margin-top: 8px;
     }
-    .wifi-item {
+    .list-item {
       display: flex;
       justify-content: space-between;
       align-items: center;
+      gap: 8px;
       padding: 7px 10px;
-      border-radius: 7px;
+      border-radius: 8px;
       background: var(--bg);
       border: 1px solid var(--border);
-      cursor: pointer;
-      font-size: 13px;
+      font-size: 12.5px;
     }
-    .wifi-item:hover { border-color: var(--accent); }
-    .wifi-meta { font-family: var(--mono); font-size: 11px; color: var(--muted); }
-    .field {
+    .list-item.clickable { cursor: pointer; }
+    .list-item.clickable:hover { border-color: var(--accent); }
+    .meta { font-family: var(--mono); font-size: 11px; color: var(--muted); }
+    .thumb-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 8px;
+      max-height: 280px;
+      overflow-y: auto;
+      margin-top: 8px;
+    }
+    .thumb {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow: hidden;
       display: flex;
       flex-direction: column;
-      gap: 5px;
-      margin-bottom: 9px;
     }
+    .thumb img { width: 100%; height: 92px; object-fit: cover; display: block; cursor: pointer; }
+    .thumb-foot {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 5px 7px;
+      font-size: 11px;
+      font-family: var(--mono);
+      color: var(--muted);
+    }
+    .thumb-foot button { padding: 2px 6px; font-size: 11px; }
+    .field { display: flex; flex-direction: column; gap: 5px; margin-bottom: 9px; }
     .field label { font-size: 12px; color: var(--muted); }
     .hint { font-size: 12px; color: var(--muted); line-height: 1.45; margin: 6px 0 0; }
+    pre.code {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      font-family: var(--mono);
+      font-size: 11.5px;
+      overflow-x: auto;
+      color: #cbd5e1;
+      margin: 6px 0 0;
+    }
+    .qr-wrap {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 8px;
+      padding: 12px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      margin-top: 8px;
+    }
+    .qr-wrap img { width: 184px; height: 184px; border-radius: 8px; background: #fff; }
     #toast {
       position: fixed;
       bottom: 18px;
@@ -275,7 +366,7 @@
       transform: translateY(10px);
       pointer-events: none;
       transition: opacity 0.2s, transform 0.2s;
-      z-index: 50;
+      z-index: 60;
     }
     #toast.show { opacity: 1; transform: translateY(0); }
   </style>
@@ -285,106 +376,231 @@
     <div class="brand">
       <span id="statusDot" class="dot"></span>
       <span>PPPP Cam Bridge</span>
+      <span class="version-pill">v0.2.0</span>
     </div>
     <div class="badges">
       <span class="badge">UID: <strong id="hdrUid">Discovering...</strong></span>
-      <span class="badge">Bridge: <strong id="hdrBridge">—</strong></span>
+      <span class="badge">Proto: <strong id="hdrProto">—</strong></span>
+      <span class="badge">Link: <strong id="hdrBridge">—</strong></span>
       <span class="badge">Status: <strong id="hdrStatus">Connecting</strong></span>
     </div>
   </header>
 
   <main>
-    <section class="stage">
-      <div class="viewport">
-        <div class="hud">
-          <span id="hudFps">0.0 FPS</span>
-          <span id="hudSize">0 KB</span>
-          <span id="hudRes">HD</span>
+    <div class="left-col">
+      <section class="stage">
+        <div class="viewport">
+          <div class="hud">
+            <span id="hudFps">0.0 FPS</span>
+            <span id="hudSize">0 KB</span>
+            <span id="hudRes">HD</span>
+            <span id="hudMotion">Motion 0%</span>
+            <span id="hudRec" class="rec" style="display:none">● REC 0.0s</span>
+          </div>
+          <img id="streamImg" src="/stream.mjpg" alt="Live camera feed" />
         </div>
-        <img id="streamImg" src="/stream.mjpg" alt="Live camera feed" />
-      </div>
-      <div class="toolbar">
-        <div class="toolbar-group">
-          <label for="resSelect" style="font-size:12px;color:var(--muted)">Resolution</label>
-          <select id="resSelect">
-            <option value="qvga">QVGA (320×240)</option>
-            <option value="vga">VGA (640×480)</option>
-            <option value="hd" selected>HD</option>
-            <option value="fd">FD</option>
-            <option value="ud">UD</option>
-          </select>
-          <label for="rotSelect" style="font-size:12px;color:var(--muted)">Orientation</label>
-          <select id="rotSelect">
-            <option value="normal">Normal</option>
-            <option value="h">Flip H</option>
-            <option value="v">Flip V</option>
-            <option value="hv">Flip H+V</option>
-          </select>
+        <div class="toolbar">
+          <div class="toolbar-group">
+            <select id="resSelect" title="Resolution">
+              <option value="qvga">QVGA (320×240)</option>
+              <option value="vga">VGA (640×480)</option>
+              <option value="hd" selected>HD</option>
+              <option value="fd">FD</option>
+              <option value="ud">UD</option>
+            </select>
+            <select id="rotSelect" title="Orientation">
+              <option value="normal">Normal</option>
+              <option value="h">Flip H</option>
+              <option value="v">Flip V</option>
+              <option value="hv">Flip H+V</option>
+            </select>
+          </div>
+          <div class="toolbar-group">
+            <button id="btnRec">● Record</button>
+            <button id="btnSnapSave" class="primary">Capture Snapshot</button>
+            <button id="btnSnapDl">Download JPG</button>
+            <button id="btnReload">Reconnect</button>
+            <button id="btnFull">Fullscreen</button>
+          </div>
         </div>
-        <div class="toolbar-group">
-          <button id="btnSnap" class="primary">Save Snapshot</button>
-          <button id="btnReload">Reconnect Stream</button>
-          <button id="btnFull">Fullscreen</button>
-        </div>
-      </div>
-    </section>
+      </section>
+
+      <section class="audio-bar">
+        <strong style="font-size:13px">Live Mic Audio (8 kHz G.711)</strong>
+        <select id="audioCodecSelect" title="Audio Codec" style="padding:5px 8px;font-size:12px">
+          <option value="alaw" selected>G.711 A-law</option>
+          <option value="ulaw">G.711 μ-law</option>
+        </select>
+        <button id="btnAudioToggle">Listen</button>
+        <audio id="audioPlayer" controls preload="none"></audio>
+      </section>
+    </div>
 
     <aside class="sidebar">
-      <div class="card">
-        <h2>Device Identity</h2>
-        <div class="uid-box">
-          <span id="uidDashed">—</span>
-          <button id="btnCopyDashed" style="padding:4px 9px;font-size:12px">Copy</button>
+      <nav class="tabs">
+        <button class="active" data-tab="control">Control</button>
+        <button data-tab="media">Media</button>
+        <button data-tab="wifi">Wi-Fi &amp; QR</button>
+        <button data-tab="integrate">Integrate</button>
+      </nav>
+
+      <!-- TAB 1: CONTROL -->
+      <div class="tab-pane active" id="tab-control">
+        <div class="card">
+          <h2>Device Identity</h2>
+          <div class="uid-box">
+            <span id="uidDashed">—</span>
+            <button id="btnCopyDashed" style="padding:4px 9px;font-size:12px">Copy</button>
+          </div>
+          <div class="kv">
+            <span class="k">Compact ID</span><span class="v" id="uidCompact">—</span>
+            <span class="k">Mobile App</span><span class="v" id="camApp">—</span>
+            <span class="k">Camera IP</span><span class="v" id="camIp">—</span>
+            <span class="k">Firmware</span><span class="v" id="camFw">—</span>
+            <span class="k">Auth</span><span class="v" id="camAuth">—</span>
+            <span class="k">Frames RX</span><span class="v" id="camFrames">0</span>
+          </div>
         </div>
-        <div class="kv">
-          <span class="k">Compact ID</span><span class="v" id="uidCompact">—</span>
-          <span class="k">Camera IP</span><span class="v" id="camIp">—</span>
-          <span class="k">Firmware</span><span class="v" id="camFw">—</span>
-          <span class="k">Auth</span><span class="v" id="camAuth">—</span>
-          <span class="k">Frames RX</span><span class="v" id="camFrames">0</span>
+
+        <div class="card">
+          <h2>PTZ Pan &amp; Tilt</h2>
+          <div class="dpad">
+            <div></div>
+            <button data-dir="up" title="Up (ArrowUp / W)">▲</button>
+            <div></div>
+            <button data-dir="left" title="Left (ArrowLeft / A)">◀</button>
+            <button data-dir="stop" title="Stop (Space)" style="font-size:12px">STOP</button>
+            <button data-dir="right" title="Right (ArrowRight / D)">▶</button>
+            <div></div>
+            <button data-dir="down" title="Down (ArrowDown / S)">▼</button>
+            <div></div>
+          </div>
+          <div class="btn-grid">
+            <button id="btnPatrolH">Patrol Pan ↔</button>
+            <button id="btnPatrolV">Patrol Tilt ↕</button>
+            <button id="btnCenter">Center</button>
+            <button id="btnLight">Toggle Light</button>
+            <button id="btnIr">Toggle IR</button>
+            <button id="btnClock">Sync Clock</button>
+          </div>
+          <p class="hint">Hold buttons or use Arrow / WASD keys to move; Space stops patrol.</p>
+        </div>
+
+        <div class="card">
+          <h2>Image Tuning &amp; Motion</h2>
+          <div class="slider-row">
+            <span>Brightness</span>
+            <input id="slBright" type="range" min="0" max="255" value="128" />
+            <span class="val" id="vBright">128</span>
+          </div>
+          <div class="slider-row">
+            <span>Contrast</span>
+            <input id="slContrast" type="range" min="0" max="255" value="128" />
+            <span class="val" id="vContrast">128</span>
+          </div>
+          <div class="slider-row">
+            <span>Saturation</span>
+            <input id="slSat" type="range" min="0" max="255" value="128" />
+            <span class="val" id="vSat">128</span>
+          </div>
+          <div class="slider-row">
+            <span>Sharpness</span>
+            <input id="slSharp" type="range" min="0" max="255" value="128" />
+            <span class="val" id="vSharp">128</span>
+          </div>
+          <div class="slider-row">
+            <span>Motion Thr</span>
+            <input id="slMotion" type="range" min="5" max="80" value="18" />
+            <span class="val" id="vMotion">18</span>
+          </div>
         </div>
       </div>
 
-      <div class="card">
-        <h2>PTZ Pan &amp; Tilt</h2>
-        <div class="dpad">
-          <div></div>
-          <button data-dir="up" title="Up (ArrowUp)">▲</button>
-          <div></div>
-          <button data-dir="left" title="Left (ArrowLeft)">◀</button>
-          <button data-dir="stop" title="Stop (Space)" style="font-size:12px">STOP</button>
-          <button data-dir="right" title="Right (ArrowRight)">▶</button>
-          <div></div>
-          <button data-dir="down" title="Down (ArrowDown)">▼</button>
-          <div></div>
+      <!-- TAB 2: MEDIA -->
+      <div class="tab-pane" id="tab-media">
+        <div class="card">
+          <h2>
+            <span>Recordings</span>
+            <button id="btnRefreshMedia" style="padding:3px 8px;font-size:11px">Refresh</button>
+          </h2>
+          <p class="hint" id="recHint">Records live video to local MP4 (via ffmpeg) or MJPEG.</p>
+          <div id="recList" class="list-box"></div>
         </div>
-        <div class="btn-grid">
-          <button id="btnCenter">Center</button>
-          <button id="btnLight">Toggle Light</button>
-          <button id="btnIr">Toggle IR</button>
-          <button id="btnClock">Sync Clock</button>
+
+        <div class="card">
+          <h2>Saved Snapshots</h2>
+          <div id="snapGrid" class="thumb-grid"></div>
         </div>
-        <p class="hint">Hold arrows (or use keyboard Arrow keys) to pan/tilt; release to stop.</p>
+
+        <div class="card">
+          <h2>Recent Motion Activity</h2>
+          <div id="motionList" class="list-box"></div>
+        </div>
       </div>
 
-      <div class="card">
-        <h2>Move Camera to Home Wi-Fi</h2>
-        <div style="display:flex;gap:8px">
-          <button id="btnWifiScan" style="flex:1">Scan 2.4 GHz Wi-Fi</button>
-          <button id="btnReboot" class="danger">Reboot</button>
+      <!-- TAB 3: WI-FI & QR -->
+      <div class="tab-pane" id="tab-wifi">
+        <div class="card">
+          <h2>Mobile App Pairing QR</h2>
+          <p class="hint">Lost the camera box? Scan this QR code in <strong id="qrAppName">YsxLite</strong> to add the Device ID instantly.</p>
+          <div class="qr-wrap">
+            <img id="qrUidImg" src="/api/qr.svg?target=uid" alt="Camera UID QR Code" />
+            <span class="meta" id="qrUidLabel">Waiting for camera UID...</span>
+          </div>
         </div>
-        <div id="wifiList" class="wifi-list"></div>
-        <div class="field">
-          <label for="wifiSsid">2.4 GHz Wi-Fi SSID</label>
-          <input id="wifiSsid" placeholder="Click a scanned network or type SSID" />
+
+        <div class="card">
+          <h2>Move Camera to Home Wi-Fi</h2>
+          <div style="display:flex;gap:8px">
+            <button id="btnWifiScan" style="flex:1">Scan 2.4 GHz Wi-Fi</button>
+            <button id="btnReboot" class="danger">Reboot</button>
+          </div>
+          <div id="wifiList" class="list-box"></div>
+          <div class="field" style="margin-top:10px">
+            <label for="wifiSsid">2.4 GHz Wi-Fi SSID</label>
+            <input id="wifiSsid" placeholder="Click a scanned network or type SSID" />
+          </div>
+          <div class="field">
+            <label for="wifiPass">Wi-Fi Password</label>
+            <input id="wifiPass" type="password" placeholder="Router password" />
+          </div>
+          <input id="wifiChan" type="hidden" value="0" />
+          <button id="btnWifiPair" class="primary" style="width:100%">Provision Home Wi-Fi</button>
+          <p class="hint">Sends Wi-Fi credentials locally over PPPP — no cloud app needed.</p>
         </div>
-        <div class="field">
-          <label for="wifiPass">Wi-Fi Password</label>
-          <input id="wifiPass" type="password" placeholder="Router password" />
+      </div>
+
+      <!-- TAB 4: INTEGRATE -->
+      <div class="tab-pane" id="tab-integrate">
+        <div class="card">
+          <h2>Stream URLs (VLC / ffplay / OBS)</h2>
+          <div class="field">
+            <label>Live MJPEG Video</label>
+            <div class="uid-box"><span id="urlMjpg">—</span><button id="btnCopyMjpg" style="padding:3px 8px;font-size:11px">Copy</button></div>
+          </div>
+          <div class="field">
+            <label>Live Snapshot JPEG</label>
+            <div class="uid-box"><span id="urlSnap">—</span><button id="btnCopySnap" style="padding:3px 8px;font-size:11px">Copy</button></div>
+          </div>
+          <div class="field">
+            <label>Live Audio WAV (8 kHz PCM)</label>
+            <div class="uid-box"><span id="urlAudio">—</span><button id="btnCopyAudio" style="padding:3px 8px;font-size:11px">Copy</button></div>
+          </div>
         </div>
-        <input id="wifiChan" type="hidden" value="0" />
-        <button id="btnWifiPair" class="primary" style="width:100%">Provision Home Wi-Fi</button>
-        <p class="hint">Sends credentials directly over local PPPP — no cloud app required. Camera will reboot onto your 2.4 GHz router.</p>
+
+        <div class="card">
+          <h2>Home Assistant (configuration.yaml)</h2>
+          <pre class="code" id="haYaml"></pre>
+        </div>
+
+        <div class="card">
+          <h2>Open Dashboard on Phone Browser</h2>
+          <p class="hint">Start with <code>--lan</code> to scan &amp; view directly in iPhone/Android Safari without any third-party app.</p>
+          <div class="qr-wrap">
+            <img id="qrUrlImg" src="/api/qr.svg?target=url" alt="Dashboard URL QR Code" />
+            <span class="meta" id="qrUrlLabel">—</span>
+          </div>
+        </div>
       </div>
     </aside>
   </main>
@@ -394,6 +610,10 @@
   <script>
     const $ = (id) => document.getElementById(id);
     let toastTimer = null;
+    let isRecording = false;
+    let lastUidLoaded = "";
+    let audioPlaying = false;
+
     function toast(msg) {
       const el = $("toast");
       el.textContent = msg;
@@ -410,17 +630,52 @@
       return res.json();
     }
 
+    // Tabs
+    document.querySelectorAll(".tabs button").forEach((btn) => {
+      btn.onclick = () => {
+        document.querySelectorAll(".tabs button").forEach((b) => b.classList.remove("active"));
+        document.querySelectorAll(".tab-pane").forEach((p) => p.classList.remove("active"));
+        btn.classList.add("active");
+        $("tab-" + btn.dataset.tab).classList.add("active");
+        if (btn.dataset.tab === "media") refreshMedia();
+      };
+    });
+
+    function updateIntegrationUrls(baseUrl) {
+      const clean = baseUrl.replace(/\/$/, "");
+      $("urlMjpg").textContent = `${clean}/stream.mjpg`;
+      $("urlSnap").textContent = `${clean}/snapshot.jpg`;
+      $("urlAudio").textContent = `${clean}/audio.wav`;
+      $("qrUrlLabel").textContent = baseUrl;
+      $("haYaml").textContent =
+`camera:
+  - platform: mjpeg
+    name: PPPP Camera
+    mjpeg_url: ${clean}/stream.mjpg
+    still_image_url: ${clean}/snapshot.jpg`;
+    }
+
     async function refreshInfo() {
       try {
         const d = await api("/api/info");
         const dot = $("statusDot");
         dot.className = "dot " + (d.streaming ? "live" : d.last_error ? "err" : "");
         $("hdrStatus").textContent = d.streaming ? "LIVE" : d.connected ? "Connected" : "Connecting...";
+        $("hdrProto").textContent = (d.protocol || "binary").toUpperCase();
+
         if (d.camera) {
           $("hdrUid").textContent = d.camera.uid_dashed;
           $("uidDashed").textContent = d.camera.uid_dashed;
           $("uidCompact").textContent = d.camera.uid_compact;
           $("camIp").textContent = `${d.camera.ip}:${d.camera.port}`;
+          const fam = d.camera.family || {};
+          $("camApp").textContent = fam.primary_app || "YsxLite";
+          $("qrAppName").textContent = fam.primary_app || "YsxLite";
+          $("qrUidLabel").textContent = d.camera.uid_dashed;
+          if (lastUidLoaded !== d.camera.uid_dashed) {
+            lastUidLoaded = d.camera.uid_dashed;
+            $("qrUidImg").src = `/api/qr.svg?target=uid&t=${Date.now()}`;
+          }
         }
         if (d.wifi_bridge && d.wifi_bridge.connected) {
           $("hdrBridge").textContent = `${d.wifi_bridge.iface} (${d.wifi_bridge.ssid})`;
@@ -430,54 +685,193 @@
           $("hdrBridge").textContent = "LAN";
         }
         $("camFw").textContent = (d.status && d.status.firmware) || "—";
-        $("camAuth").textContent = d.logged_in ? "Authenticated (admin)" : "Pending";
+        $("camAuth").textContent = d.logged_in ? "Authenticated" : "Pending";
         $("camFrames").textContent = String(d.total_frames || 0);
         $("hudFps").textContent = `${(d.fps || 0).toFixed(1)} FPS`;
         $("hudSize").textContent = `${((d.last_frame_bytes || 0) / 1024).toFixed(1)} KB`;
         $("hudRes").textContent = (d.resolution || "hd").toUpperCase();
+
+        const mScore = Number(d.motion_score || 0);
+        const mEl = $("hudMotion");
+        mEl.textContent = `Motion ${mScore.toFixed(0)}%`;
+        mEl.className = mScore >= (d.motion_threshold || 18) ? "motion-hot" : "";
+
+        const rec = d.recording || {};
+        isRecording = Boolean(rec.recording);
+        $("hudRec").style.display = isRecording ? "inline-block" : "none";
+        if (isRecording) {
+          $("hudRec").textContent = `● REC ${rec.elapsed_seconds.toFixed(1)}s (${rec.frames}f)`;
+          $("btnRec").textContent = "■ Stop Rec";
+          $("btnRec").className = "recording";
+        } else {
+          $("btnRec").textContent = "● Record";
+          $("btnRec").className = "";
+        }
+        $("recHint").textContent = rec.ffmpeg_available
+          ? "ffmpeg detected: recording directly to H.264 MP4."
+          : "ffmpeg not found: recording raw .mjpeg streams.";
+
+        const ml = $("motionList");
+        const evs = d.motion_events || [];
+        ml.innerHTML = evs.length
+          ? evs.map((e) => `<div class="list-item"><span>${e.timestamp}</span><span class="meta">score ${e.score}% · ${(e.frame_bytes/1024).toFixed(1)} KB</span></div>`).join("")
+          : `<div class="meta">No motion spikes above threshold yet.</div>`;
+
+        if (d.server && d.server.access_url) {
+          updateIntegrationUrls(d.server.access_url);
+        }
       } catch (e) {
         $("hdrStatus").textContent = "Server offline";
       }
     }
 
+    async function refreshMedia() {
+      const [snaps, recs] = await Promise.all([api("/api/snapshots"), api("/api/recordings")]);
+      const sg = $("snapGrid");
+      sg.innerHTML = "";
+      (snaps.snapshots || []).forEach((s) => {
+        const el = document.createElement("div");
+        el.className = "thumb";
+        el.innerHTML = `<img src="${s.url}" alt="${s.name}" onclick="window.open('${s.url}','_blank')" />
+          <div class="thumb-foot">
+            <span>${(s.bytes / 1024).toFixed(0)} KB</span>
+            <span>
+              <a href="${s.url}?download=1" style="color:#93c5fd;text-decoration:none;margin-right:6px">↓</a>
+              <button data-del-snap="${s.name}">✕</button>
+            </span>
+          </div>`;
+        sg.appendChild(el);
+      });
+      if (!sg.children.length) sg.innerHTML = `<div class="meta">No saved snapshots yet.</div>`;
+
+      sg.querySelectorAll("button[data-del-snap]").forEach((b) => {
+        b.onclick = async () => {
+          await fetch(`/api/snapshots/${encodeURIComponent(b.dataset.delSnap)}`, { method: "DELETE" });
+          refreshMedia();
+        };
+      });
+
+      const rl = $("recList");
+      rl.innerHTML = "";
+      (recs.recordings || []).forEach((r) => {
+        const el = document.createElement("div");
+        el.className = "list-item";
+        el.innerHTML = `<div style="min-width:0;overflow:hidden;text-overflow:ellipsis">
+            <div><a href="${r.url}" target="_blank" style="color:#93c5fd;text-decoration:none">${r.name}</a></div>
+            <div class="meta">${r.modified} · ${(r.bytes / 1024).toFixed(1)} KB</div>
+          </div>
+          <div style="display:flex;gap:5px">
+            <a href="${r.url}?download=1"><button style="padding:4px 7px;font-size:11px">↓</button></a>
+            <button data-del-rec="${r.name}" class="danger" style="padding:4px 7px;font-size:11px">✕</button>
+          </div>`;
+        rl.appendChild(el);
+      });
+      if (!rl.children.length) rl.innerHTML = `<div class="meta">No recordings yet.</div>`;
+
+      rl.querySelectorAll("button[data-del-rec]").forEach((b) => {
+        b.onclick = async () => {
+          await fetch(`/api/recordings/${encodeURIComponent(b.dataset.delRec)}`, { method: "DELETE" });
+          refreshMedia();
+        };
+      });
+    }
+
     setInterval(refreshInfo, 1200);
     refreshInfo();
 
-    $("btnCopyDashed").onclick = async () => {
-      const txt = $("uidDashed").textContent;
+    const copyText = async (id, label) => {
+      const txt = $(id).textContent;
       if (txt && txt !== "—") {
         await navigator.clipboard.writeText(txt);
-        toast(`Copied ${txt}`);
+        toast(`Copied ${label}`);
       }
     };
+    $("btnCopyDashed").onclick = () => copyText("uidDashed", "Device ID");
+    $("btnCopyMjpg").onclick = () => copyText("urlMjpg", "MJPEG URL");
+    $("btnCopySnap").onclick = () => copyText("urlSnap", "Snapshot URL");
+    $("btnCopyAudio").onclick = () => copyText("urlAudio", "Audio WAV URL");
 
-    $("btnSnap").onclick = () => {
+    $("btnSnapSave").onclick = async () => {
+      const r = await api("/api/snapshots", { method: "POST", body: "{}" });
+      toast(r.ok ? `Saved ${r.snapshot.name}` : `Error: ${r.error}`);
+      refreshMedia();
+    };
+    $("btnSnapDl").onclick = () => {
       const a = document.createElement("a");
       a.href = `/snapshot.jpg?download=1&t=${Date.now()}`;
       a.click();
     };
-
+    $("btnRec").onclick = async () => {
+      if (!isRecording) {
+        const r = await api("/api/record/start", { method: "POST", body: "{}" });
+        toast(r.ok ? `Recording started (${r.format})` : `Error: ${r.error}`);
+      } else {
+        const r = await api("/api/record/stop", { method: "POST", body: "{}" });
+        toast(r.ok && r.saved ? `Saved ${r.saved.name}` : "Recording stopped");
+        refreshMedia();
+      }
+      refreshInfo();
+    };
+    $("btnRefreshMedia").onclick = refreshMedia;
     $("btnReload").onclick = () => {
       $("streamImg").src = `/stream.mjpg?t=${Date.now()}`;
       toast("Reconnecting stream...");
     };
-
     $("btnFull").onclick = () => {
       const img = $("streamImg");
       if (img.requestFullscreen) img.requestFullscreen();
     };
 
-    $("resSelect").onchange = async (e) => {
-      const r = await api("/api/video", { method: "POST", body: JSON.stringify({ resolution: e.target.value }) });
-      toast(r.ok ? `Resolution set to ${e.target.value.toUpperCase()}` : `Error: ${r.error}`);
+    // Audio player
+    $("btnAudioToggle").onclick = () => {
+      const player = $("audioPlayer");
+      if (!audioPlaying) {
+        player.src = `/audio.wav?t=${Date.now()}`;
+        player.play().catch(() => {});
+        audioPlaying = true;
+        $("btnAudioToggle").textContent = "Mute";
+        toast("Live audio stream started");
+      } else {
+        player.pause();
+        player.removeAttribute("src");
+        player.load();
+        audioPlaying = false;
+        $("btnAudioToggle").textContent = "Listen";
+      }
+    };
+    $("audioCodecSelect").onchange = async (e) => {
+      await api("/api/audio/codec", { method: "POST", body: JSON.stringify({ codec: e.target.value }) });
+      toast(`Audio codec: ${e.target.value}`);
     };
 
+    // Video & Image tuning
+    $("resSelect").onchange = async (e) => {
+      const r = await api("/api/video", { method: "POST", body: JSON.stringify({ resolution: e.target.value }) });
+      toast(r.ok ? `Resolution: ${e.target.value.toUpperCase()}` : `Error: ${r.error}`);
+    };
     $("rotSelect").onchange = async (e) => {
       const r = await api("/api/video", { method: "POST", body: JSON.stringify({ rotate: e.target.value }) });
       toast(r.ok ? `Orientation: ${e.target.value}` : `Error: ${r.error}`);
     };
+    [
+      ["slBright", "vBright", "brightness"],
+      ["slContrast", "vContrast", "contrast"],
+      ["slSat", "vSat", "saturation"],
+      ["slSharp", "vSharp", "sharpness"],
+    ].forEach(([slId, valId, field]) => {
+      $(slId).oninput = (e) => { $(valId).textContent = e.target.value; };
+      $(slId).onchange = async (e) => {
+        await api("/api/video", { method: "POST", body: JSON.stringify({ [field]: Number(e.target.value) }) });
+        toast(`${field} = ${e.target.value}`);
+      };
+    });
+    $("slMotion").oninput = (e) => { $("vMotion").textContent = e.target.value; };
+    $("slMotion").onchange = async (e) => {
+      await api("/api/motion", { method: "POST", body: JSON.stringify({ threshold: Number(e.target.value) }) });
+      toast(`Motion threshold = ${e.target.value}%`);
+    };
 
-    // PTZ press-and-hold controls
+    // PTZ press-and-hold + keyboard Arrow/WASD
     document.querySelectorAll(".dpad button[data-dir]").forEach((btn) => {
       const dir = btn.dataset.dir;
       if (dir === "stop") {
@@ -502,11 +896,20 @@
       btn.addEventListener("pointercancel", stop);
     });
 
-    // Keyboard arrow shortcuts (when not typing in an input)
-    const keyMap = { ArrowUp: "up", ArrowDown: "down", ArrowLeft: "left", ArrowRight: "right" };
+    const keyMap = {
+      ArrowUp: "up", w: "up", W: "up",
+      ArrowDown: "down", s: "down", S: "down",
+      ArrowLeft: "left", a: "left", A: "left",
+      ArrowRight: "right", d: "right", D: "right",
+    };
     let heldKey = null;
     window.addEventListener("keydown", (e) => {
       if (["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement.tagName)) return;
+      if (e.code === "Space") {
+        e.preventDefault();
+        api("/api/ptz", { method: "POST", body: JSON.stringify({ direction: "stop", mode: "stop" }) });
+        return;
+      }
       const dir = keyMap[e.key];
       if (dir && heldKey !== e.key) {
         e.preventDefault();
@@ -521,6 +924,14 @@
       }
     });
 
+    $("btnPatrolH").onclick = async () => {
+      await api("/api/ptz", { method: "POST", body: JSON.stringify({ direction: "left_right", mode: "start" }) });
+      toast("Horizontal patrol started (press STOP or Space to halt)");
+    };
+    $("btnPatrolV").onclick = async () => {
+      await api("/api/ptz", { method: "POST", body: JSON.stringify({ direction: "up_down", mode: "start" }) });
+      toast("Vertical patrol started (press STOP or Space to halt)");
+    };
     $("btnCenter").onclick = async () => {
       await api("/api/ptz", { method: "POST", body: JSON.stringify({ direction: "center", mode: "start" }) });
       toast("Centering camera...");
@@ -555,12 +966,12 @@
         }
         (r.networks || []).forEach((n) => {
           const item = document.createElement("div");
-          item.className = "wifi-item";
-          item.innerHTML = `<span>${n.ssid || "(hidden)"}</span><span class="wifi-meta">Ch ${n.channel} · ${n.rssi} dBm</span>`;
+          item.className = "list-item clickable";
+          item.innerHTML = `<span>${n.ssid || "(hidden)"}</span><span class="meta">${n.channel ? "Ch " + n.channel + " · " : ""}${n.rssi} dBm</span>`;
           item.onclick = () => {
             $("wifiSsid").value = n.ssid;
             $("wifiChan").value = String(n.channel || 0);
-            toast(`Selected ${n.ssid} (Ch ${n.channel})`);
+            toast(`Selected ${n.ssid}`);
           };
           list.appendChild(item);
         });

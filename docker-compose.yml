@@ -1,0 +1,21 @@
+services:
+  pppp-cam-bridge:
+    build: .
+    container_name: pppp-cam-bridge
+    network_mode: host
+    restart: unless-stopped
+    cap_add:
+      - NET_RAW
+      - NET_ADMIN
+    volumes:
+      - ./media:/data/media
+    command:
+      - serve
+      - --host
+      - 0.0.0.0
+      - --port
+      - "4000"
+      - --camera-ip
+      - auto
+      - --media-dir
+      - /data/media

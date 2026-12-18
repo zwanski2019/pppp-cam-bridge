@@ -8,7 +8,9 @@ from pppp_cam_bridge.pppp import (
     VIDEO_MARKER,
     build_ptz_passthrough,
     build_wifi_provision_payload,
+    compute_motion_score,
     decode_uid_bytes,
+    detect_camera_family,
     encode_uid_bytes,
     parse_dev_status,
     parse_wifi_scan,
@@ -106,6 +108,26 @@ class ProtocolTests(unittest.TestCase):
         client._handle_video_drw(0x0000, hdr2 + b"\xff\xd8\xff\xd9")
         self.assertEqual(client._video_epoch, 1)
         self.assertEqual(client.get_latest_frame(), b"\xff\xd8\xff\xd9")
+
+    def test_camera_family_detection(self) -> None:
+        self.assertEqual(detect_camera_family("PTZA")["primary_app"], "YsxLite")
+        self.assertEqual(detect_camera_family("PTZA")["protocol"], "binary")
+        self.assertEqual(detect_camera_family("FTYC")["primary_app"], "FtyCamPro")
+        self.assertEqual(detect_camera_family("DGOK")["protocol"], "json")
+        self.assertEqual(detect_camera_family("DGOK")["default_password"], "6666")
+        self.assertEqual(detect_camera_family("DGOK")["primary_app"], "HDWiFiCamPro")
+
+    def test_motion_score_and_muxed_audio(self) -> None:
+        base = b"\xff\xd8" + (b"\x10" * 1000) + b"\xff\xd9"
+        same = b"\xff\xd8" + (b"\x10" * 1000) + b"\xff\xd9"
+        changed = b"\xff\xd8" + (b"\xef" * 1450) + b"\xff\xd9"
+        self.assertEqual(compute_motion_score(base, same), 0.0)
+        self.assertGreater(compute_motion_score(base, changed), 25.0)
+
+        client = PpppCameraClient(auto_stream=False)
+        audio_hdr = VIDEO_MARKER + b"\x06" + b"\x00" * 27
+        client._handle_video_drw(0, audio_hdr + b"\xd5\xd5\xd5\xd5")
+        self.assertEqual(client.total_audio_bytes, 8)
 
 
 if __name__ == "__main__":

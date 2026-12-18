@@ -1,4 +1,6 @@
-"""Threaded HTTP server providing live MJPEG stream, snapshots, and REST control API."""
+"""Threaded HTTP server providing live MJPEG video, G.711->WAV audio, recording,
+snapshot gallery, QR codes, Home Assistant metadata, and REST control API.
+"""
 
 from __future__ import annotations
 
@@ -8,10 +10,13 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
+from .audio import build_streaming_wav_header
 from .pppp import PpppCameraClient
-from .wifi import get_iface_state
+from .qr import render_qr_svg
+from .recorder import MediaStore
+from .wifi import get_host_lan_ip, get_iface_state
 
 log = logging.getLogger("pppp_cam_bridge.server")
 
@@ -22,9 +27,26 @@ class CameraHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, server_address: tuple[str, int], client: PpppCameraClient) -> None:
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        client: PpppCameraClient,
+        media: MediaStore | None = None,
+        lan_exposed: bool = False,
+    ) -> None:
         self.client = client
+        self.media = media or MediaStore()
+        self.lan_exposed = lan_exposed
+        self.client.add_frame_listener(self.media.write_frame)
         super().__init__(server_address, CameraRequestHandler)
+
+    def server_close(self) -> None:
+        try:
+            self.media.stop_recording()
+        except Exception:
+            pass
+        self.client.remove_frame_listener(self.media.write_frame)
+        super().server_close()
 
 
 class CameraRequestHandler(BaseHTTPRequestHandler):
@@ -42,6 +64,22 @@ class CameraRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _send_bytes(
+        self,
+        data: bytes,
+        content_type: str,
+        status: int = HTTPStatus.OK,
+        filename: str | None = None,
+    ) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        if filename:
+            self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+        self.end_headers()
+        self.wfile.write(data)
+
     def _read_json_body(self) -> dict[str, Any]:
         length = int(self.headers.get("Content-Length", "0") or "0")
         if length <= 0:
@@ -56,24 +94,84 @@ class CameraRequestHandler(BaseHTTPRequestHandler):
 
         if path in ("/", "/index.html"):
             html = (WEB_DIR / "index.html").read_bytes()
-            self.send_response(HTTPStatus.OK)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(html)))
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            self.wfile.write(html)
+            self._send_bytes(html, "text/html; charset=utf-8")
             return
 
         if path == "/api/info":
             info = self.server.client.get_info()
             if self.server.client.iface:
                 info["wifi_bridge"] = get_iface_state(self.server.client.iface)
+            info["recording"] = self.server.media.recording_status()
+            info["snapshot_count"] = len(self.server.media.list_snapshots())
+            info["recording_count"] = len(self.server.media.list_recordings())
+            host_ip = get_host_lan_ip() if self.server.lan_exposed else self.server.server_address[0]
+            port = self.server.server_address[1]
+            info["server"] = {
+                "host": self.server.server_address[0],
+                "port": port,
+                "lan_exposed": self.server.lan_exposed,
+                "access_url": f"http://{host_ip}:{port}/",
+            }
             self._send_json(info)
+            return
+
+        if path == "/api/qr.svg":
+            target = (qs.get("target") or ["uid"])[0]
+            raw_data = (qs.get("data") or [""])[0].strip()
+            if not raw_data:
+                if target == "url":
+                    host_ip = get_host_lan_ip() if self.server.lan_exposed else self.server.server_address[0]
+                    raw_data = f"http://{host_ip}:{self.server.server_address[1]}/"
+                elif self.server.client.camera:
+                    raw_data = self.server.client.camera.uid_dashed
+                else:
+                    self._send_json({"ok": False, "error": "Camera UID not discovered yet"}, status=HTTPStatus.SERVICE_UNAVAILABLE)
+                    return
+            try:
+                svg = render_qr_svg(raw_data, module_size=7, border=4).encode("utf-8")
+                self._send_bytes(svg, "image/svg+xml; charset=utf-8")
+            except ValueError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+            return
+
+        if path == "/api/snapshots":
+            self._send_json({"ok": True, "snapshots": self.server.media.list_snapshots()})
+            return
+
+        if path == "/api/recordings":
+            self._send_json(
+                {
+                    "ok": True,
+                    "status": self.server.media.recording_status(),
+                    "recordings": self.server.media.list_recordings(),
+                }
+            )
+            return
+
+        if path.startswith("/captures/"):
+            name = unquote(path[len("/captures/") :])
+            try:
+                fpath = self.server.media.get_snapshot_path(name)
+                dl = fpath.name if qs.get("download") == ["1"] else None
+                self._send_bytes(fpath.read_bytes(), "image/jpeg", filename=dl)
+            except (ValueError, FileNotFoundError):
+                self._send_json({"ok": False, "error": "Snapshot not found"}, status=HTTPStatus.NOT_FOUND)
+            return
+
+        if path.startswith("/recordings/"):
+            name = unquote(path[len("/recordings/") :])
+            try:
+                fpath = self.server.media.get_recording_path(name)
+                ctype = "video/mp4" if fpath.suffix == ".mp4" else "application/octet-stream"
+                dl = fpath.name if qs.get("download") == ["1"] else None
+                self._send_bytes(fpath.read_bytes(), ctype, filename=dl)
+            except (ValueError, FileNotFoundError):
+                self._send_json({"ok": False, "error": "Recording not found"}, status=HTTPStatus.NOT_FOUND)
             return
 
         if path == "/api/wifi/scan":
             try:
-                networks = self.server.client.scan_wifi(timeout=5.0)
+                networks = self.server.client.scan_wifi(timeout=6.0)
                 self._send_json({"ok": True, "networks": networks})
             except Exception as exc:
                 self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_GATEWAY)
@@ -86,19 +184,14 @@ class CameraRequestHandler(BaseHTTPRequestHandler):
             if not frame:
                 self._send_json({"ok": False, "error": "No video frame available yet"}, status=HTTPStatus.SERVICE_UNAVAILABLE)
                 return
-            self.send_response(HTTPStatus.OK)
-            self.send_header("Content-Type", "image/jpeg")
-            self.send_header("Content-Length", str(len(frame)))
-            self.send_header("Cache-Control", "no-store")
+            if qs.get("save") == ["1"]:
+                prefix = self.server.client.camera.uid_compact if self.server.client.camera else "camera"
+                self.server.media.save_snapshot(frame, prefix=prefix)
+            dl_name = None
             if qs.get("download") == ["1"]:
-                cam_id = (
-                    self.server.client.camera.uid_dashed
-                    if self.server.client.camera
-                    else "camera"
-                )
-                self.send_header("Content-Disposition", f'attachment; filename="{cam_id}-snapshot.jpg"')
-            self.end_headers()
-            self.wfile.write(frame)
+                cam_id = self.server.client.camera.uid_dashed if self.server.client.camera else "camera"
+                dl_name = f"{cam_id}-snapshot.jpg"
+            self._send_bytes(frame, "image/jpeg", filename=dl_name)
             return
 
         if path == "/stream.mjpg":
@@ -125,6 +218,31 @@ class CameraRequestHandler(BaseHTTPRequestHandler):
                     self.wfile.flush()
             except (BrokenPipeError, ConnectionResetError, OSError):
                 return
+
+        if path == "/audio.wav":
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "audio/wav")
+            self.send_header("Cache-Control", "no-store, no-cache")
+            self.end_headers()
+            self.server.client.acquire_audio()
+            seq = 0
+            try:
+                self.wfile.write(build_streaming_wav_header(sample_rate=8000, channels=1, bits_per_sample=16))
+                self.wfile.flush()
+                while True:
+                    seq, chunks = self.server.client.wait_for_audio(seq, timeout=2.0)
+                    if not chunks:
+                        # Write 100ms of silence keepalive so browser audio buffers don't stall
+                        self.wfile.write(b"\x00" * 1600)
+                        self.wfile.flush()
+                        continue
+                    for chunk in chunks:
+                        self.wfile.write(chunk)
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                return
+            finally:
+                self.server.client.release_audio()
 
         self._send_json({"ok": False, "error": "Not found"}, status=HTTPStatus.NOT_FOUND)
 
@@ -153,11 +271,50 @@ class CameraRequestHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/api/video":
-                if "resolution" in body:
-                    client.set_resolution(str(body["resolution"]))
-                if "rotate" in body:
-                    client.set_rotate(str(body["rotate"]))
-                self._send_json({"ok": True, "resolution": client.resolution})
+                updated: dict[str, Any] = {}
+                for field in ("resolution", "rotate", "brightness", "contrast", "saturation", "sharpness", "framerate", "bitrate"):
+                    if field in body:
+                        client.set_video_param(field, body[field])
+                        updated[field] = body[field]
+                self._send_json({"ok": True, "updated": updated, "resolution": client.resolution})
+                return
+
+            if path == "/api/audio/codec":
+                codec = str(body.get("codec", "alaw")).lower()
+                if codec not in ("alaw", "ulaw"):
+                    raise ValueError("Codec must be 'alaw' or 'ulaw'")
+                client.audio_codec = codec
+                self._send_json({"ok": True, "codec": codec})
+                return
+
+            if path == "/api/motion":
+                if "threshold" in body:
+                    thr = max(1.0, min(float(body["threshold"]), 100.0))
+                    client.motion_threshold = thr
+                self._send_json({"ok": True, "threshold": client.motion_threshold})
+                return
+
+            if path == "/api/snapshots":
+                frame = client.get_latest_frame()
+                if not frame:
+                    self._send_json({"ok": False, "error": "No video frame available yet"}, status=HTTPStatus.SERVICE_UNAVAILABLE)
+                    return
+                prefix = client.camera.uid_compact if client.camera else "camera"
+                saved = self.server.media.save_snapshot(frame, prefix=prefix)
+                self._send_json({"ok": True, "snapshot": saved})
+                return
+
+            if path == "/api/record/start":
+                prefix = client.camera.uid_compact if client.camera else "camera"
+                fps = getattr(client, "fps", 6.0)
+                fps = fps if fps >= 1.0 else 6.0
+                st = self.server.media.start_recording(prefix=prefix, fps=fps)
+                self._send_json({"ok": True, **st})
+                return
+
+            if path == "/api/record/stop":
+                res = self.server.media.stop_recording()
+                self._send_json({"ok": True, **res})
                 return
 
             if path == "/api/light":
@@ -194,7 +351,33 @@ class CameraRequestHandler(BaseHTTPRequestHandler):
         except Exception as exc:
             self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_GATEWAY)
 
+    def do_DELETE(self) -> None:
+        parsed = urlparse(self.path)
+        path = parsed.path
+        try:
+            if path.startswith("/api/snapshots/"):
+                name = unquote(path[len("/api/snapshots/") :])
+                self.server.media.delete_snapshot(name)
+                self._send_json({"ok": True, "deleted": name})
+                return
+            if path.startswith("/api/recordings/"):
+                name = unquote(path[len("/api/recordings/") :])
+                self.server.media.delete_recording(name)
+                self._send_json({"ok": True, "deleted": name})
+                return
+            self._send_json({"ok": False, "error": "Not found"}, status=HTTPStatus.NOT_FOUND)
+        except (ValueError, FileNotFoundError) as exc:
+            self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.NOT_FOUND)
+        except RuntimeError as exc:
+            self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.CONFLICT)
 
-def run_server(client: PpppCameraClient, host: str = "127.0.0.1", port: int = 4000) -> CameraHTTPServer:
-    srv = CameraHTTPServer((host, port), client)
-    return srv
+
+def run_server(
+    client: PpppCameraClient,
+    host: str = "127.0.0.1",
+    port: int = 4000,
+    media_dir: str | Path = "./media",
+    lan_exposed: bool = False,
+) -> CameraHTTPServer:
+    media = MediaStore(base_dir=media_dir)
+    return CameraHTTPServer((host, port), client, media=media, lan_exposed=lan_exposed)

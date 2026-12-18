@@ -557,3 +557,61 @@ def wifi_down(iface: str = "wlan_cam") -> dict[str, Any]:
         _run(["nmcli", "general", "reload", "conf"], check=False)
 
     return {"iface": iface, "removed_iface": removed_iface, "removed_nm_conf": removed_conf}
+
+
+def get_lan_broadcast_targets() -> list[dict[str, str]]:
+    """Return active non-loopback, non-container IPv4 interfaces and subnet broadcast addresses.
+
+    Useful for zero-config LAN auto-discovery of cameras that have already joined
+    a home router (e.g. ``wlp9s0f0`` -> ``192.168.1.255``) as well as any active
+    virtual camera bridge interface (``wlan_cam`` -> ``192.168.238.1``).
+    """
+    out = _run(["ip", "-4", "-o", "addr", "show", "scope", "global"], check=False).stdout
+    targets: list[dict[str, str]] = []
+    skip_prefixes = ("docker", "br-", "veth", "virbr", "tailscale", "wg", "tun", "podman", "cni")
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) < 4:
+            continue
+        iface = parts[1]
+        if any(iface.startswith(p) for p in skip_prefixes):
+            continue
+        cidr = parts[3]
+        if "/" not in cidr:
+            continue
+        try:
+            iface_ip = ipaddress.IPv4Interface(cidr)
+        except ValueError:
+            continue
+        net = iface_ip.network
+        if net.prefixlen >= 31:
+            continue
+        targets.append(
+            {
+                "iface": iface,
+                "ip": str(iface_ip.ip),
+                "broadcast": str(net.broadcast_address),
+                "gateway_guess": str(next(net.hosts())),
+                "network": str(net),
+            }
+        )
+    # Prefer dedicated virtual bridge first if connected, then Wi-Fi/Ethernet
+    targets.sort(key=lambda t: (0 if "cam" in t["iface"] else 1, t["iface"]))
+    return targets
+
+
+def get_host_lan_ip() -> str:
+    """Return the primary LAN IPv4 address of this host (for mobile browser access URLs)."""
+    for target in get_lan_broadcast_targets():
+        if "cam" not in target["iface"]:
+            return target["ip"]
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect(("1.1.1.1", 80))
+            return s.getsockname()[0]
+        finally:
+            s.close()
+    except OSError:
+        return "127.0.0.1"
+
