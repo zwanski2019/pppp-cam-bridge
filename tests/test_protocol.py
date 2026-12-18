@@ -4,6 +4,8 @@ import struct
 import unittest
 
 from pppp_cam_bridge.pppp import (
+    PpppCameraClient,
+    VIDEO_MARKER,
     build_ptz_passthrough,
     build_wifi_provision_payload,
     decode_uid_bytes,
@@ -93,6 +95,17 @@ class ProtocolTests(unittest.TestCase):
         )
         ok, msg = parse_dual_sta_support(sample_iw)
         self.assertTrue(ok, msg)
+
+    def test_video_drw_16bit_wraparound(self) -> None:
+        client = PpppCameraClient(auto_stream=False)
+        hdr1 = VIDEO_MARKER + b"\x03" + b"\x00" * 11 + struct.pack("<I", 4) + b"\x00" * 12
+        hdr2 = VIDEO_MARKER + b"\x03" + b"\x00" * 11 + struct.pack("<I", 4) + b"\x00" * 12
+        client._handle_video_drw(0xFFFE, hdr1 + b"\xff\xd8")
+        client._handle_video_drw(0xFFFF, b"\xff\xd9")
+        # Wraparound from 0xFFFF -> 0x0000 must increment epoch without UnboundLocalError
+        client._handle_video_drw(0x0000, hdr2 + b"\xff\xd8\xff\xd9")
+        self.assertEqual(client._video_epoch, 1)
+        self.assertEqual(client.get_latest_frame(), b"\xff\xd8\xff\xd9")
 
 
 if __name__ == "__main__":

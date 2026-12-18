@@ -674,6 +674,7 @@ class PpppCameraClient:
         # Handle 16-bit DRW index wraparound
         if self._last_vid_raw_idx > 0xFF00 and raw_idx < 0x0100:
             self._video_epoch += 1
+            pkt_epoch = self._video_epoch
         elif self._video_epoch > 0 and self._last_vid_raw_idx < 0x0100 and raw_idx > 0xFF00:
             pkt_epoch = self._video_epoch - 1
         else:
