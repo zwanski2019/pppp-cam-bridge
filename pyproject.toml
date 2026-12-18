@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pppp-cam-bridge"
+version = "0.1.0"
+description = "Zero-downtime dual-Wi-Fi bridge, firewall-safe discovery, browser live viewer, PTZ controller, and local Wi-Fi provisioner for PPPP/Beken IP cameras (PTZA, PTZD, FTYC, BATE, A9/X5)"
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.9"
+keywords = ["camera", "pppp", "p2p", "ptz", "mjpeg", "iot", "wifi", "linux", "local-control"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Environment :: Web Environment",
+    "Intended Audience :: Developers",
+    "Intended Audience :: End Users/Desktop",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: Home Automation",
+    "Topic :: Multimedia :: Video :: Capture",
+]
+
+[project.scripts]
+pppp-cam-bridge = "pppp_cam_bridge.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["pppp_cam_bridge*"]
+
+[tool.setuptools.package-data]
+pppp_cam_bridge = ["web/*.html"]
