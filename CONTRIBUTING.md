@@ -25,3 +25,5 @@ If you test `pppp-cam-bridge` on a new camera prefix (e.g. `PTZD`, `BATE`, `DGOK
 - Keep runtime dependencies strictly to the Python 3.9+ standard library (optional binaries like `ffmpeg` must degrade gracefully).
 - Never commit real camera UIDs, home Wi-Fi SSIDs, passwords, or hardware MAC addresses.
 - Add unit tests under `tests/` and verify `python3 -m unittest discover -s tests -v` passes.
+- Check the packaged entry point still works: `pip install . && pppp-cam-bridge --help`.
+- Security issues in the tool itself: report privately, see [SECURITY.md](SECURITY.md).

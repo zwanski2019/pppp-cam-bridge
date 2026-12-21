@@ -2,7 +2,18 @@
 
 **Connect, recover lost Device IDs + QR codes, stream live MJPEG video & G.711 audio, record MP4 clips, control PTZ, and provision Wi-Fi on budget PPPP IP cameras (`PTZA`, `PTZD`, `FTYC`, `BATE`, `DGOK`, `DGOA`, A9/X5) locally from Linux — without dropping your internet connection and without touching any proprietary cloud app.**
 
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue.svg)](pyproject.toml)
+[![Zero dependencies](https://img.shields.io/badge/dependencies-stdlib_only-brightgreen.svg)](pyproject.toml)
+[![CI](https://github.com/zwanski2019/pppp-cam-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/zwanski2019/pppp-cam-bridge/actions/workflows/ci.yml)
+[![Last commit](https://img.shields.io/github/last-commit/zwanski2019/pppp-cam-bridge)](https://github.com/zwanski2019/pppp-cam-bridge/commits/main)
+[![GitHub stars](https://img.shields.io/github/stars/zwanski2019/pppp-cam-bridge?style=social)](https://github.com/zwanski2019/pppp-cam-bridge/stargazers)
+
+[Features](#feature-highlights-v020) • [Install](#install) • [Usage](#quick-start) • [How it works](#how-it-works) • [Contributing](#contributing)
+
 **Zero external Python dependencies** (Python 3.9–3.14+ standard library only; optional `ffmpeg` enables direct H.264 MP4 recording with automatic `.mjpeg` fallback).
+
+![pppp-cam-bridge --help](assets/demo.svg)
 
 ---
 
@@ -43,6 +54,21 @@ Budget Wi-Fi PTZ and mini IP cameras (sold under dozens of white-label brands us
 | `FTYC`, `FTZ` | Binary PPPP | `admin` / `admin` | **FtyCamPro** *(alt: YsxLite)* |
 | `BATE`, `BATC`, `TBAT` | Binary PPPP | `admin` / `admin` | **YsxLite** / **FtyCamPro** |
 | `DGOK`, `DGOA`, `DGB`, `DBG` | JSON PPPP | `admin` / `6666` | **HDWiFiCamPro** *(alt: LookCam)* |
+
+---
+
+## Install
+
+```bash
+pipx install git+https://github.com/zwanski2019/pppp-cam-bridge
+# or
+uv tool install git+https://github.com/zwanski2019/pppp-cam-bridge
+pppp-cam-bridge --help
+```
+
+Discovery, bridging and streaming need raw sockets, so run those commands with `sudo` (or grant `CAP_NET_RAW`, as the [systemd unit](systemd/pppp-cam-bridge.service) does). When installed with pipx under your user, call it as `sudo "$(command -v pppp-cam-bridge)" serve --open`.
+
+From source, no install needed: clone the repo and run `python3 -m pppp_cam_bridge`, as in the Quick Start below.
 
 ---
 
@@ -140,6 +166,15 @@ When running `serve` (default `http://127.0.0.1:4000`):
 
 ---
 
+## How it works
+
+1. **Bridge** (`wifi-up`): adds a virtual station interface on the same Wi-Fi card, tells NetworkManager to leave it alone through a runtime-only config in `/run`, joins the camera's open AP and takes a DHCP lease over raw sockets, so your main connection, routes and DNS stay as they were.
+2. **Discover**: broadcasts the PPPP `LAN_SEARCH` on UDP 32108. Cameras answer from a random high port that a stateful firewall would drop, so a short `AF_PACKET` listener catches the `PUNCH_PKT`, then the handshake continues over a normal UDP socket, which creates an ordinary conntrack entry.
+3. **Session**: picks Binary or JSON PPPP from the Device ID prefix in the reply (or `--protocol`), logs in with the family's default credentials (or yours), and speaks the reliable DRW channel for commands, video and audio.
+4. **Serve**: a stdlib HTTP server re-publishes frames as MJPEG, decodes G.711 audio to WAV, records through `ffmpeg` when present, and exposes PTZ, image, Wi-Fi and clock controls as a small JSON API.
+
+---
+
 ## Protocol Credits & Prior Art
 
 The PPPP Binary & JSON command tables, `xq` byte-rotation cipher, G.711 codec specs, PTZ passthrough framing, and 264-byte Wi-Fi provisioning structures build on the community reverse-engineering work in:
@@ -156,6 +191,20 @@ The PPPP Binary & JSON command tables, `xq` byte-rotation cipher, G.711 codec sp
 - Only connect to cameras you own or have explicit authorization to manage.
 - Runtime NetworkManager isolation is written to `/run/NetworkManager/conf.d/` (ephemeral tmpfs — never touches `/etc`) and cleaned up by `wifi-down`.
 
+## Contributing
+
+Hardware reports for new UID prefixes, protocol fixes and tests are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md). Report security issues in the tool itself privately, as described in [SECURITY.md](SECURITY.md).
+
+## More tools by @zwanski2019
+
+- [huntleash](https://github.com/zwanski2019/huntleash): scope firewall for AI hacking agents: live bug bounty scope enforced at the hook, the proxy and MCP
+- [forkgap](https://github.com/zwanski2019/forkgap): find the forks, release branches and vendored copies a security fix never reached
+- [patchsiblings](https://github.com/zwanski2019/patchsiblings): learn bug patterns from a repo's own security fixes and find the unfixed siblings at HEAD
+- [racepwn](https://github.com/zwanski2019/racepwn): HTTP/2 single-packet race condition harness (last-byte sync)
+- [ssrfmap](https://github.com/zwanski2019/ssrfmap): blind SSRF detection with Interactsh out-of-band callback correlation
+- [subtak](https://github.com/zwanski2019/subtak): subdomain takeover verification scanner
+- [routez](https://github.com/zwanski2019/routez): API route fuzzer with a recon playbook engine and web GUI
+
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT © Mohamed Zwanski ([@zwanski2019](https://github.com/zwanski2019)) — see [LICENSE](LICENSE).

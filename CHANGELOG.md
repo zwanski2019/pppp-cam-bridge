@@ -2,6 +2,16 @@
 
 All notable changes to `pppp-cam-bridge` are documented in this file.
 
+## [Unreleased] - 2026-12-21
+
+### Added
+- README: badges, install section (`pipx` / `uv tool install` from GitHub), CLI demo, "How it works", links to sibling tools.
+- `SECURITY.md`, issue forms, PR template and social preview image.
+- CI step that installs the package and runs the `pppp-cam-bridge` entry point.
+
+### Changed
+- LICENSE copyright line now reads "Mohamed Zwanski".
+
 ## [0.2.0] - 2026-12-18
 
 ### Added

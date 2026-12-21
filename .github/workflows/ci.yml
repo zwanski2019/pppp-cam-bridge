@@ -21,3 +21,8 @@ jobs:
         run: python -m unittest discover -s tests -v
       - name: Verify CLI help
         run: python -m pppp_cam_bridge --help
+      - name: Install as a package and run the entry point
+        run: |
+          pip install .
+          pppp-cam-bridge --version
+          pppp-cam-bridge --help
