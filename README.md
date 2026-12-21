@@ -5,7 +5,6 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue.svg)](pyproject.toml)
 [![Zero dependencies](https://img.shields.io/badge/dependencies-stdlib_only-brightgreen.svg)](pyproject.toml)
-[![CI](https://github.com/zwanski2019/pppp-cam-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/zwanski2019/pppp-cam-bridge/actions/workflows/ci.yml)
 [![Last commit](https://img.shields.io/github/last-commit/zwanski2019/pppp-cam-bridge)](https://github.com/zwanski2019/pppp-cam-bridge/commits/main)
 [![GitHub stars](https://img.shields.io/github/stars/zwanski2019/pppp-cam-bridge?style=social)](https://github.com/zwanski2019/pppp-cam-bridge/stargazers)
 
