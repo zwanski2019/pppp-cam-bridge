@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pppp-cam-bridge"
-version = "0.2.0"
+version = "0.3.0"
 description = "Zero-downtime dual-Wi-Fi bridge, firewall-safe discovery, live MJPEG + G.711 audio browser console, MP4 recorder, QR code generator, PTZ controller, and local Wi-Fi provisioner for PPPP IP cameras (PTZA, PTZD, FTYC, BATE, DGOK, A9/X5)"
 readme = "README.md"
 license = {text = "MIT"}
@@ -30,4 +30,4 @@ pppp-cam-bridge = "pppp_cam_bridge.cli:main"
 include = ["pppp_cam_bridge*"]
 
 [tool.setuptools.package-data]
-pppp_cam_bridge = ["web/*.html"]
+pppp_cam_bridge = ["web/*.html", "web/*.css", "web/*.js"]

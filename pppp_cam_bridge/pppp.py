@@ -1,427 +1,159 @@
 """Pure-Python PPPP Binary & JSON protocol client for budget IP cameras.
 
 Supports:
-- Binary protocol cameras: PTZA, PTZD, FTYC, BATE, TBAT (Beken BK7252 / YsxLite / FtyCamPro)
-- JSON protocol cameras: DGOK, DGOA, DGB, DBG (A9 / X5 / HDWiFiCamPro)
+- Binary protocol cameras: PTZA, PTZD, FTYC, BATE, TBAT, ACCQ (Beken BK7252 / YsxLite / FtyCamPro)
+- JSON protocol cameras: DGOK, DGOA, DGOB, DGB, DBG (A9 / X5 / HDWiFiCamPro / vi365)
+- Both plain UDP and XOR1-encrypted UDP PPPP packet transport layers.
 
-Features:
-- Firewall-safe local discovery (single and multi-camera): uses an optional brief
-  ``AF_PACKET`` sniffer when ``CAP_NET_RAW`` is available so stateful firewalls
-  (``ufw``/``nftables``) that drop camera replies from random high UDP ports are
-  bypassed cleanly without modifying any firewall rules. Falls back to standard
-  UDP discovery when unprivileged.
-- Persistent background reader/keepalive thread with automatic ``DRW_ACK``,
-  16-bit sequence wraparound handling, and auto-reconnect.
-- Epoch-aware MJPEG frame reassembly (32-byte ``55 aa 15 a8`` header + embedded
-  length + JPEG SOI/EOI validation) and frame-listener hooks for local recording.
-- On-demand live 8 kHz G.711 A-law/u-law audio streaming (DRW Channel 2 and
-  muxed Channel-1 stream type ``0x06``) decoded to 16-bit PCM WAV.
-- PTZ control & patrol sweeps, white-light & IR toggles, full image tuning
-  (resolution, flip, brightness, contrast, saturation, sharpness, framerate),
-  clock sync, Wi-Fi scan, and local 264-byte Wi-Fi provisioning.
+Stateless wire protocol constants, cipher, and parsers live in
+``pppp_cam_bridge.protocol`` and are re-exported here for backward compatibility.
 """
 
 from __future__ import annotations
 
+import bisect
 import collections
 import datetime
+import errno
 import json
 import logging
-import os
 import socket
 import struct
 import threading
 import time
-from dataclasses import asdict, dataclass
 from typing import Any, Callable
 
 from .audio import decode_g711
+from .config import (
+    validate_audio_codec,
+    validate_iface_name,
+    validate_positive_float,
+    validate_protocol,
+    validate_resolution,
+    validate_video_param,
+    validate_wifi_channel,
+    validate_wifi_credentials,
+)
+from .diagnostics import build_runtime_diagnostics
+from .errors import (
+    AuthenticationError,
+    BridgeError,
+    DeviceTimeoutError,
+    ProtocolError,
+    redact_mapping,
+    redact_text,
+    structured_error_from_exception,
+)
+from .protocol import (  # noqa: F401 - re-exported for backward compatibility
+    ACK_NET_WIFISETTING_GET,
+    ACK_NET_WIFISETTING_SET,
+    ACK_NET_WIFI_SCAN,
+    ACK_PEER_LIVEAUDIO_START,
+    ACK_PEER_LIVEAUDIO_STOP,
+    ACK_PEER_LIVEVIDEO_START,
+    ACK_PEER_LIVEVIDEO_STOP,
+    ACK_PEER_VIDEOPARAM_GET,
+    ACK_PEER_VIDEOPARAM_SET,
+    ACK_SD_INFO_GET,
+    ACK_SYSTEM_DATETIME_GET,
+    ACK_SYSTEM_INF_GET,
+    ACK_SYSTEM_STATUS_GET,
+    ACK_SYSTEM_USER_CHK,
+    BINARY_ACK_STATUS_CODES,
+    CAM_MAGIC,
+    CMD_NET_WIFISETTING_GET,
+    CMD_NET_WIFISETTING_SET,
+    CMD_NET_WIFI_SCAN,
+    CMD_PASSTHROUGH_STRING_PUT,
+    CMD_PEER_IRCUT_ONOFF,
+    CMD_PEER_LIGHTFILL_ONOFF,
+    CMD_PEER_LIVEAUDIO_START,
+    CMD_PEER_LIVEAUDIO_STOP,
+    CMD_PEER_LIVEVIDEO_START,
+    CMD_PEER_LIVEVIDEO_STOP,
+    CMD_PEER_VIDEOPARAM_GET,
+    CMD_PEER_VIDEOPARAM_SET,
+    CMD_PTZ_SET,
+    CMD_SD_INFO_GET,
+    CMD_SYSTEM_DATETIME_GET,
+    CMD_SYSTEM_DATETIME_SET,
+    CMD_SYSTEM_INF_GET,
+    CMD_SYSTEM_REBOOT,
+    CMD_SYSTEM_STATUS_GET,
+    CMD_SYSTEM_USER_CHK,
+    JSON_CMD_CHECK_USER,
+    JSON_CMD_DEV_CONTROL,
+    JSON_CMD_GET_PARMS,
+    JSON_CMD_GET_RECORD_PARAM,
+    JSON_CMD_GET_WHITELIGHT,
+    JSON_CMD_GET_WIFI,
+    JSON_CMD_PTZ_CONTROL,
+    JSON_CMD_SCAN_WIFI,
+    JSON_CMD_SET_DATETIME,
+    JSON_CMD_SET_WHITELIGHT,
+    JSON_CMD_SET_WIFI,
+    JSON_CMD_STREAM,
+    JSON_PREAMBLE,
+    JSON_PREFIXES,
+    JSON_PTZ_VALUES,
+    JSON_START_CMD,
+    PASSTHROUGH_START,
+    PKT_CLOSE,
+    PKT_DRW,
+    PKT_DRW_ACK,
+    PKT_LAN_SEARCH,
+    PKT_LAN_SEARCH_EXT,
+    PKT_P2P_ALIVE,
+    PKT_P2P_ALIVE_ACK,
+    PKT_P2P_RDY,
+    PKT_PUNCH_PKT,
+    PTZ_DIRECTIONS,
+    PTZ_PARAM_TYPE_DIRECTION,
+    PTZ_PARAM_TYPE_PREFAB,
+    PTZ_PREFAB_DEL,
+    PTZ_PREFAB_GET,
+    PTZ_PREFAB_REC,
+    PTZ_PREFAB_SET,
+    START_CMD,
+    VIDEO_MARKER,
+    VIDEO_PARAM_IDS,
+    VIDEO_RESOLUTIONS,
+    VIDEO_ROTATIONS,
+    XOR1_ENC_KEY,
+    XOR1_KEY_TABLE,
+    DiscoveredCamera,
+    build_ptz_passthrough,
+    build_ptz_preset_passthrough,
+    build_wifi_provision_payload,
+    compute_motion_score,
+    decode_transport_packet,
+    decode_uid_bytes,
+    describe_binary_ack_status,
+    detect_camera_family,
+    encode_transport_packet,
+    encode_uid_bytes,
+    format_timezone_offset,
+    parse_dev_status,
+    parse_wifi_scan,
+    xor1_decode,
+    xor1_encode,
+    xq_decode,
+    xq_encode,
+)
 
 log = logging.getLogger("pppp_cam_bridge.pppp")
 
-CAM_MAGIC = 0xF1
-VIDEO_MARKER = b"\x55\xaa\x15\xa8"
-START_CMD = b"\x11\x0a"
-JSON_START_CMD = b"\x06\x0a"
-JSON_PREAMBLE = b"\x06\x0a\xa0\x80"
-PASSTHROUGH_START = 0x010A
-
-# PPPP transport packet types
-PKT_LAN_SEARCH = 0x30
-PKT_LAN_SEARCH_EXT = 0x32
-PKT_PUNCH_PKT = 0x41
-PKT_P2P_RDY = 0x42
-PKT_DRW = 0xD0
-PKT_DRW_ACK = 0xD1
-PKT_P2P_ALIVE = 0xE0
-PKT_P2P_ALIVE_ACK = 0xE1
-PKT_CLOSE = 0xF0
-
-# Binary protocol command IDs
-CMD_SYSTEM_STATUS_GET = 0x1008
-ACK_SYSTEM_STATUS_GET = 0x1108
-CMD_SYSTEM_REBOOT = 0x1011
-CMD_SYSTEM_INF_GET = 0x1012
-ACK_SYSTEM_INF_GET = 0x1112
-CMD_SYSTEM_USER_CHK = 0x1020
-ACK_SYSTEM_USER_CHK = 0x1120
-CMD_SYSTEM_DATETIME_SET = 0x1040
-CMD_SYSTEM_DATETIME_GET = 0x1041
-ACK_SYSTEM_DATETIME_GET = 0x1141
-CMD_SD_INFO_GET = 0x2004
-ACK_SD_INFO_GET = 0x2104
-
-CMD_PEER_LIVEAUDIO_START = 0x3000
-ACK_PEER_LIVEAUDIO_START = 0x3100
-CMD_PEER_LIVEAUDIO_STOP = 0x3001
-ACK_PEER_LIVEAUDIO_STOP = 0x3101
-CMD_PEER_IRCUT_ONOFF = 0x300A
-CMD_PEER_LIGHTFILL_ONOFF = 0x300B
-CMD_PEER_LIVEVIDEO_START = 0x3010
-ACK_PEER_LIVEVIDEO_START = 0x3110
-CMD_PEER_LIVEVIDEO_STOP = 0x3011
-ACK_PEER_LIVEVIDEO_STOP = 0x3111
-CMD_PEER_VIDEOPARAM_SET = 0x3018
-ACK_PEER_VIDEOPARAM_SET = 0x3118
-CMD_PEER_VIDEOPARAM_GET = 0x3019
-ACK_PEER_VIDEOPARAM_GET = 0x3119
-
-CMD_PTZ_SET = 0x5049
-CMD_PASSTHROUGH_STRING_PUT = 0x50FF
-
-CMD_NET_WIFISETTING_SET = 0x6001
-ACK_NET_WIFISETTING_SET = 0x6101
-CMD_NET_WIFISETTING_GET = 0x6002
-ACK_NET_WIFISETTING_GET = 0x6102
-CMD_NET_WIFI_SCAN = 0x6003
-ACK_NET_WIFI_SCAN = 0x6103
-
-# JSON protocol command IDs (DGOK / DGOA / DGB / HDWiFiCamPro)
-JSON_CMD_CHECK_USER = 100
-JSON_CMD_GET_PARMS = 101
-JSON_CMD_DEV_CONTROL = 102
-JSON_CMD_STREAM = 111
-JSON_CMD_GET_WIFI = 112
-JSON_CMD_SCAN_WIFI = 113
-JSON_CMD_SET_WIFI = 114
-JSON_CMD_PTZ_CONTROL = 128
-JSON_CMD_SET_WHITELIGHT = 304
-
-JSON_PTZ_VALUES: dict[str, int] = {
-    "up": 0,
-    "up_stop": 1,
-    "down": 2,
-    "down_stop": 3,
-    "left": 4,
-    "left_stop": 5,
-    "right": 6,
-    "right_stop": 7,
-}
-
-PTZ_DIRECTIONS: dict[str, int] = {
-    "up": 0,
-    "down": 1,
-    "left": 2,
-    "right": 3,
-    "up_down": 4,
-    "left_right": 5,
-    "left_up": 6,
-    "left_down": 7,
-    "right_up": 8,
-    "right_down": 9,
-    "center": 10,
-    "original": 11,
-    "stop": 12,
-}
-
-VIDEO_RESOLUTIONS: dict[str, int] = {
-    "qvga": 0,
-    "vga": 1,
-    "hd": 2,
-    "fd": 3,
-    "ud": 4,
-}
-
-VIDEO_ROTATIONS: dict[str, int] = {
-    "normal": 0,
-    "h": 1,
-    "v": 2,
-    "hv": 3,
-}
-
-VIDEO_PARAM_IDS: dict[str, int] = {
-    "resolution": 1,
-    "brightness": 2,
-    "contrast": 3,
-    "saturation": 4,
-    "sharpness": 5,
-    "framerate": 6,
-    "bitrate": 7,
-    "rotate": 8,
-}
-
-JSON_PREFIXES = ("DGOK", "DGOA", "DGOB", "DGB", "DBG")
-
-
-def detect_camera_family(prefix: str) -> dict[str, Any]:
-    """Identify protocol flavor, default credentials, and companion mobile app from UID prefix."""
-    p = prefix.upper().strip()
-    if p.startswith(("PTZ", "PIZ")):
-        return {
-            "protocol": "binary",
-            "default_user": "admin",
-            "default_password": "admin",
-            "primary_app": "YsxLite",
-            "alt_apps": ["FtyCamPro"],
-            "chipset_hint": "Beken BK7252 PTZ",
-        }
-    if p.startswith(("FTY", "FTZ")):
-        return {
-            "protocol": "binary",
-            "default_user": "admin",
-            "default_password": "admin",
-            "primary_app": "FtyCamPro",
-            "alt_apps": ["YsxLite"],
-            "chipset_hint": "Beken BK7252",
-        }
-    if p.startswith(("BAT", "TBAT")):
-        return {
-            "protocol": "binary",
-            "default_user": "admin",
-            "default_password": "admin",
-            "primary_app": "YsxLite",
-            "alt_apps": ["FtyCamPro"],
-            "chipset_hint": "Beken A9/X5",
-        }
-    if p.startswith(JSON_PREFIXES):
-        return {
-            "protocol": "json",
-            "default_user": "admin",
-            "default_password": "6666",
-            "primary_app": "HDWiFiCamPro",
-            "alt_apps": ["LookCam", "iWFCam"],
-            "chipset_hint": "A9/X5 JSON PPPP",
-        }
-    return {
-        "protocol": "binary",
-        "default_user": "admin",
-        "default_password": "admin",
-        "primary_app": "YsxLite / FtyCamPro",
-        "alt_apps": ["HDWiFiCamPro"],
-        "chipset_hint": "Generic PPPP",
-    }
-
-
-def xq_encode(data: bytes, shift: int = 4) -> bytes:
-    """Encode binary command payload using the PPPP byte-flip + rotation cipher."""
-    flipped = bytes((b - 1) if (b & 1) else (b + 1) for b in data)
-    if not flipped:
-        return flipped
-    s = shift % len(flipped)
-    return flipped[s:] + flipped[:s]
-
-
-def xq_decode(data: bytes, shift: int = 4) -> bytes:
-    """Decode binary command payload using the PPPP byte-flip + rotation cipher."""
-    flipped = bytes((b - 1) if (b & 1) else (b + 1) for b in data)
-    if not flipped:
-        return flipped
-    s = shift % len(flipped)
-    return flipped[-s:] + flipped[:-s]
-
-
-def decode_uid_bytes(uid_bytes: bytes) -> tuple[str, int, str, str, str]:
-    """Decode 20-byte PPPP UID payload into (prefix, serial, suffix, dashed, compact)."""
-    if len(uid_bytes) < 20:
-        raise ValueError(f"Expected 20-byte UID payload, got {len(uid_bytes)}")
-    prefix = uid_bytes[:4].rstrip(b"\x00").decode("ascii", errors="ignore")
-    serial = struct.unpack(">Q", uid_bytes[4:12])[0]
-    suffix = uid_bytes[12:20].rstrip(b"\x00").decode("ascii", errors="ignore")
-    dashed = f"{prefix}-{serial:06d}-{suffix}"
-    compact = f"{prefix}{serial:06d}{suffix}"
-    return prefix, serial, suffix, dashed, compact
-
-
-def encode_uid_bytes(prefix: str, serial: int, suffix: str) -> bytes:
-    return struct.pack(">4sQ8s", prefix.encode("ascii")[:4], int(serial), suffix.encode("ascii")[:8])
-
-
-def parse_dev_status(data: bytes) -> dict[str, Any]:
-    """Decode 124-byte ACK_SYSTEM_STATUS_GET payload."""
-    if len(data) < 124:
-        return {"raw_len": len(data)}
-    (
-        sw_ver,
-        bat_level,
-        time_zone,
-        rec_nmb,
-        wifi_dbm,
-        power_supply,
-        dev_name,
-        sd_status,
-        p2p_status,
-        conn_type,
-        rec_on_start,
-        pic_on_start,
-        ir_cut,
-        osd_enable,
-        alarm_enable,
-        mode,
-        dhcp,
-        mac,
-        ip_bytes,
-        mask_bytes,
-        pic_nmb,
-        total_size,
-        used_size,
-    ) = struct.unpack("<4s5i64s10B6s4s4s3I", data[:124])
-
-    firmware = ".".join(str(b) for b in reversed(sw_ver))
-    tz_valid = abs(time_zone) <= 14 * 3600 and time_zone % 900 == 0
-    tz_str = f"UTC{-time_zone // 3600:+d}" if tz_valid else None
-    return {
-        "firmware": firmware,
-        "dev_name": dev_name.split(b"\x00", 1)[0].decode("ascii", errors="ignore"),
-        "mac": mac.hex(":"),
-        "ip_addr": ".".join(str(b) for b in ip_bytes),
-        "netmask": ".".join(str(b) for b in mask_bytes),
-        "sd_status": sd_status,
-        "sessions_connected": p2p_status,
-        "conn_type": conn_type,
-        "ir_cut": ir_cut,
-        "osd_enable": osd_enable,
-        "alarm_enable": alarm_enable,
-        "mode": mode,
-        "dhcp": dhcp,
-        "bat_level_mv": bat_level,
-        "power_supply": power_supply,
-        "wifi_dbm": wifi_dbm if -127 <= wifi_dbm <= -1 else None,
-        "timezone": tz_str,
-        "rec_count": None if rec_nmb in (-1, 0xFFFFFFFF) else rec_nmb,
-        "pic_count": None if pic_nmb == 0xFFFFFFFF else pic_nmb,
-        "sd_total": total_size,
-        "sd_used": used_size,
-    }
-
-
-def parse_wifi_scan(count: int, data: bytes) -> list[dict[str, Any]]:
-    """Parse 92-byte (0x5c) entries from ACK_NET_WIFI_SCAN."""
-    rec_len = 0x5C
-    max_items = len(data) // rec_len
-    n = min(count, max_items) if count > 0 else max_items
-    items: list[dict[str, Any]] = []
-    for i in range(n):
-        rec = data[i * rec_len : (i + 1) * rec_len]
-        ssid = rec[:0x40].split(b"\x00", 1)[0].decode("utf-8", errors="replace")
-        bssid = rec[0x40:0x46].hex(":")
-        security, dbm0, dbm1, mode, channel = struct.unpack_from("<IiiII", rec, 0x48)
-        items.append(
-            {
-                "ssid": ssid,
-                "bssid": bssid,
-                "security": security,
-                "rssi": dbm0,
-                "signal_alt": dbm1,
-                "mode": mode,
-                "channel": channel if 1 <= channel <= 14 else 0,
-            }
-        )
-    return items
-
-
-def build_wifi_provision_payload(
-    ssid: str,
-    password: str,
-    channel: int = 0,
-    auth: int = 0,
-    dhcp: bool = True,
-) -> bytes:
-    """Build the 264-byte (0x108) ``tag_wifiParams`` payload for CMD_NET_WIFISETTING_SET."""
-    buf = bytearray(0x108)
-    struct.pack_into("<I", buf, 0x00, 1)  # enable
-    struct.pack_into("<I", buf, 0x04, 0)
-    struct.pack_into("<I", buf, 0x08, 2)
-    buf[0x0C] = channel & 0xFF
-    buf[0x10] = auth & 0xFF
-    buf[0x14] = 1 if dhcp else 0
-
-    ssid_b = ssid.encode("utf-8")[:31]
-    pwd_b = password.encode("utf-8")[:127]
-    buf[0x18 : 0x18 + len(ssid_b)] = ssid_b
-    buf[0x38 : 0x38 + len(pwd_b)] = pwd_b
-
-    for off, val in (
-        (0xB8, b"0.0.0.0"),
-        (0xC8, b"0.255.255.255"),
-        (0xD8, b"0.0.0.0"),
-        (0xE8, b"0.0.0.0"),
-        (0xF8, b"0.0.0.0"),
-    ):
-        buf[off : off + len(val)] = val
-    return bytes(buf)
-
-
-def build_ptz_passthrough(direction_id: int) -> bytes:
-    """Build ``CMD_PASSTHROUGH_STRING_PUT`` payload wrapping ``CMD_PTZ_SET``."""
-    data = struct.pack(">III", 0, direction_id, 0)  # param_type=DIRECTION(0)
-    hdr = struct.pack(">4H4x", PASSTHROUGH_START, CMD_PTZ_SET & 0xFFFF, (len(data) + 4) & 0xFFFF, 0xFFFF)
-    return struct.pack("<I", len(hdr) + len(data)) + hdr + data
-
-
-def compute_motion_score(prev_frame: bytes | None, curr_frame: bytes) -> float:
-    """Compute a fast, dependency-free 0..100 activity score between consecutive JPEG frames.
-
-    Combines relative compressed payload size delta (which rises sharply on scene
-    changes in hardware MJPEG encoders) with a 16-bin coarse byte-distribution L1
-    distance over the JPEG entropy-coded scan body.
-    """
-    if not prev_frame or len(prev_frame) < 512 or len(curr_frame) < 512:
-        return 0.0
-    size_delta = abs(len(curr_frame) - len(prev_frame)) / max(len(prev_frame), 1)
-
-    # Sample 64 evenly spaced bytes from the interior scan data (skip headers/trailers)
-    def _hist16(buf: bytes) -> list[int]:
-        h = [0] * 16
-        start = min(256, len(buf) // 6)
-        end = max(start + 16, len(buf) - 64)
-        step = max(1, (end - start) // 64)
-        for idx in range(start, end, step):
-            h[buf[idx] >> 4] += 1
-        return h
-
-    h1 = _hist16(prev_frame)
-    h2 = _hist16(curr_frame)
-    total = max(sum(h2), 1)
-    l1 = sum(abs(a - b) for a, b in zip(h1, h2)) / (2.0 * total)
-    score = min(100.0, round((size_delta * 220.0) + (l1 * 45.0), 1))
-    return score
-
-
-@dataclass
-class DiscoveredCamera:
-    ip: str
-    port: int
-    uid_dashed: str
-    uid_compact: str
-    prefix: str
-    serial: int
-    suffix: str
-    uid_bytes: bytes
-    iface: str = ""
-
-    @property
-    def family(self) -> dict[str, Any]:
-        return detect_camera_family(self.prefix)
-
-    def to_dict(self) -> dict[str, Any]:
-        d = asdict(self)
-        d.pop("uid_bytes", None)
-        d["family"] = self.family
-        return d
+DEFAULT_DISCOVERY_PORT = 32108
+MAX_PENDING_VIDEO_CHUNKS = 512
+_BASE_BACKOFF_SECONDS = 1.5
+_MAX_BACKOFF_SECONDS = 15.0
 
 
 def _get_iface_ipv4(iface: str) -> str | None:
-    import fcntl
+    try:
+        import fcntl
+    except ImportError:
+        return None
 
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
@@ -435,19 +167,54 @@ def _get_iface_ipv4(iface: str) -> str | None:
 
 def _bind_udp_socket(iface: str | None = None, local_ip: str = "0.0.0.0") -> socket.socket:
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    if iface:
-        try:
-            sock.setsockopt(socket.SOL_SOCKET, 25, iface.encode("utf-8"))  # SO_BINDTODEVICE
-        except PermissionError:
-            pass
-        if local_ip == "0.0.0.0":
-            detected = _get_iface_ipv4(iface)
-            if detected:
-                local_ip = detected
-    sock.bind((local_ip, 0))
-    return sock
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if iface:
+            safe_iface = validate_iface_name(iface)
+            so_bindtodevice = getattr(socket, "SO_BINDTODEVICE", 25)
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, so_bindtodevice, safe_iface.encode("utf-8"))
+            except PermissionError:
+                log.debug("SO_BINDTODEVICE on %s requires CAP_NET_RAW; falling back to IP bind", safe_iface)
+            except OSError as exc:
+                if exc.errno == errno.ENODEV:
+                    raise BridgeError(
+                        f"Network interface {safe_iface!r} does not exist (No such device).",
+                        code="NET_SOCKET_ERROR",
+                        category="network",
+                        remediation="Run `ip -brief addr` to verify the interface name.",
+                        details={"iface": safe_iface},
+                    ) from exc
+                log.debug("SO_BINDTODEVICE unavailable on %s: %s", safe_iface, exc)
+            if local_ip == "0.0.0.0":
+                detected = _get_iface_ipv4(safe_iface)
+                if detected:
+                    local_ip = detected
+        sock.bind((local_ip, 0))
+        return sock
+    except Exception:
+        sock.close()
+        raise
+
+
+def _open_raw_packet_sniffer(iface: str) -> socket.socket | None:
+    """Open an AF_PACKET socket on ``iface`` if permitted (supports non-root CAP_NET_RAW)."""
+    if not hasattr(socket, "AF_PACKET"):
+        return None
+    try:
+        rs = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0003))
+    except (PermissionError, OSError) as exc:
+        log.debug("AF_PACKET sniffer unavailable (%s); using standard UDP discovery", exc)
+        return None
+    try:
+        rs.bind((iface, 0))
+        rs.settimeout(0.1)
+        return rs
+    except OSError as exc:
+        rs.close()
+        log.debug("AF_PACKET bind failed on %s (%s); using standard UDP discovery", iface, exc)
+        return None
 
 
 def discover_all_cameras(
@@ -456,8 +223,9 @@ def discover_all_cameras(
     timeout: float = 2.5,
     sock: socket.socket | None = None,
     stop_on_first: bool = False,
+    discovery_port: int = DEFAULT_DISCOVERY_PORT,
 ) -> list[DiscoveredCamera]:
-    """Discover one or all PPPP cameras reachable via UDP 32108, surviving stateful firewalls."""
+    """Discover one or all PPPP cameras reachable via UDP 32108 (plain + XOR1), surviving stateful firewalls."""
     own_sock = sock is None
     if sock is None:
         sock = _bind_udp_socket(iface=iface)
@@ -468,8 +236,17 @@ def discover_all_cameras(
     stop_flag = threading.Event()
     sniffer_thread: threading.Thread | None = None
 
-    def _record(ip: str, port: int, uid_raw: bytes) -> None:
-        prefix, serial, suffix, dashed, compact = decode_uid_bytes(uid_raw)
+    def _handle_reply(ip: str, port: int, raw_payload: bytes) -> None:
+        decoded_pair = decode_transport_packet(raw_payload)
+        if decoded_pair is None:
+            return
+        encryption, pkt = decoded_pair
+        if len(pkt) < 24 or pkt[0] != CAM_MAGIC or pkt[1] != PKT_PUNCH_PKT:
+            return
+        try:
+            prefix, serial, suffix, dashed, compact = decode_uid_bytes(pkt[4:24])
+        except ValueError:
+            return
         cam = DiscoveredCamera(
             ip=ip,
             port=port,
@@ -478,44 +255,52 @@ def discover_all_cameras(
             prefix=prefix,
             serial=serial,
             suffix=suffix,
-            uid_bytes=uid_raw,
+            uid_bytes=pkt[4:24],
             iface=iface or "",
+            encryption=encryption,
         )
         with found_lock:
             found_by_uid[dashed] = cam
         if stop_on_first:
             stop_flag.set()
 
-    # Use AF_PACKET when permitted so ufw/nftables dropping replies from random high ports doesn't block discovery
-    if iface and os.geteuid() == 0:
-        def _sniff() -> None:
-            rs = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0003))
-            rs.bind((iface, 0))
-            rs.settimeout(0.1)
+    # Attempt AF_PACKET whenever CAP_NET_RAW is available (works for both root and systemd AmbientCapabilities)
+    raw_sock = _open_raw_packet_sniffer(iface) if iface else None
+    if raw_sock is not None:
+        def _sniff(rs: socket.socket) -> None:
             try:
                 while not stop_flag.is_set():
                     try:
                         frame = rs.recv(4096)
                     except socket.timeout:
                         continue
+                    except OSError:
+                        break
                     if len(frame) < 42 or struct.unpack_from("!H", frame, 12)[0] != 0x0800 or frame[23] != 17:
                         continue
                     sip = socket.inet_ntoa(frame[26:30])
                     if target_ip != "255.255.255.255" and not target_ip.endswith(".255") and sip != target_ip:
                         continue
                     ihl = (frame[14] & 0x0F) * 4
+                    if len(frame) < 14 + ihl + 8:
+                        continue
                     sp, dp = struct.unpack_from("!HH", frame, 14 + ihl)
                     if dp != my_port:
                         continue
-                    pl = frame[14 + ihl + 8 :]
-                    if len(pl) >= 24 and pl[0] == CAM_MAGIC and pl[1] == PKT_PUNCH_PKT:
-                        _record(sip, sp, pl[4:24])
+                    _handle_reply(sip, sp, frame[14 + ihl + 8 :])
             finally:
-                rs.close()
+                try:
+                    rs.close()
+                except OSError:
+                    pass
 
-        sniffer_thread = threading.Thread(target=_sniff, daemon=True)
+        sniffer_thread = threading.Thread(target=_sniff, args=(raw_sock,), daemon=True)
         sniffer_thread.start()
         time.sleep(0.08)
+
+    plain_search = bytes([CAM_MAGIC, PKT_LAN_SEARCH, 0, 0])
+    xor1_search = xor1_encode(plain_search)
+    plain_search_ext = bytes([CAM_MAGIC, PKT_LAN_SEARCH_EXT, 0, 0])
 
     try:
         sock.settimeout(0.25)
@@ -524,14 +309,14 @@ def discover_all_cameras(
         while time.monotonic() < deadline and not stop_flag.is_set():
             now = time.monotonic()
             if now - last_send >= 0.45:
-                sock.sendto(bytes([CAM_MAGIC, PKT_LAN_SEARCH, 0, 0]), (target_ip, 32108))
+                sock.sendto(plain_search, (target_ip, discovery_port))
+                sock.sendto(xor1_search, (target_ip, discovery_port))
                 if last_send > 0.0:
-                    sock.sendto(bytes([CAM_MAGIC, PKT_LAN_SEARCH_EXT, 0, 0]), (target_ip, 32108))
+                    sock.sendto(plain_search_ext, (target_ip, discovery_port))
                 last_send = now
             try:
                 data, addr = sock.recvfrom(4096)
-                if len(data) >= 24 and data[0] == CAM_MAGIC and data[1] == PKT_PUNCH_PKT:
-                    _record(addr[0], addr[1], data[4:24])
+                _handle_reply(addr[0], addr[1], data)
             except socket.timeout:
                 continue
     finally:
@@ -550,6 +335,7 @@ def discover_camera(
     iface: str | None = None,
     timeout: float = 3.0,
     sock: socket.socket | None = None,
+    discovery_port: int = DEFAULT_DISCOVERY_PORT,
 ) -> DiscoveredCamera:
     """Discover the first PPPP camera at ``target_ip`` (unicast or subnet broadcast)."""
     cams = discover_all_cameras(
@@ -558,14 +344,19 @@ def discover_camera(
         timeout=timeout,
         sock=sock,
         stop_on_first=True,
+        discovery_port=discovery_port,
     )
     if not cams:
-        raise TimeoutError(f"No PPPP camera responded at {target_ip}:32108 within {timeout:.1f}s")
+        raise DeviceTimeoutError(
+            f"No PPPP camera responded at {target_ip}:{discovery_port} within {timeout:.1f}s",
+            code="PROTO_DISCOVERY_TIMEOUT",
+            details={"target_ip": target_ip, "port": discovery_port, "iface": iface or "", "timeout": timeout},
+        )
     return cams[0]
 
 
 class PpppCameraClient:
-    """Thread-safe persistent PPPP (Binary + JSON) session with live MJPEG & G.711 audio."""
+    """Thread-safe persistent PPPP (Binary + JSON, plain + XOR1) session with live MJPEG & G.711 audio."""
 
     def __init__(
         self,
@@ -578,21 +369,28 @@ class PpppCameraClient:
         audio_codec: str = "alaw",
         auto_stream: bool = True,
         on_before_connect: Callable[[], tuple[str, str | None] | str | None] | None = None,
+        discovery_port: int = DEFAULT_DISCOVERY_PORT,
     ) -> None:
         self.camera_ip = camera_ip
-        self.iface = iface
+        self.iface = validate_iface_name(iface, allow_empty=True) or None
         self.username = username
         self.password = password  # If empty, resolved from camera family defaults ('admin' or '6666')
-        self.resolution = resolution
-        self.protocol_mode = protocol
-        self.active_protocol = "binary"
-        self.audio_codec = audio_codec
+        self.resolution = validate_resolution(resolution)
+        self.protocol_mode = validate_protocol(protocol)
+        self.active_protocol = "binary" if self.protocol_mode == "auto" else self.protocol_mode
+        self.active_encryption = "none"
+        self.audio_codec = validate_audio_codec(audio_codec)
         self.auto_stream = auto_stream
         self.on_before_connect = on_before_connect
+        self.discovery_port = discovery_port
 
         self._sock: socket.socket | None = None
         self._send_lock = threading.Lock()
+        self._state_lock = threading.RLock()
+        self._event_cond = threading.Condition()
+        self._event_seq = 0
         self._stop = threading.Event()
+        self._reconnect_req = threading.Event()
         self._rdy_event = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -601,10 +399,11 @@ class PpppCameraClient:
         self.logged_in = False
         self.status: dict[str, Any] = {}
         self.last_error: str | None = None
+        self._recent_errors: collections.deque[dict[str, Any]] = collections.deque(maxlen=25)
 
         self._ticket = b"\x00\x00\x00\x00"
         self._out_idx = 0
-        self._waiters: dict[int, tuple[threading.Event, list[Any]]] = {}
+        self._waiters: dict[int, list[tuple[threading.Event, list[Any]]]] = {}
         self._waiter_lock = threading.Lock()
 
         # Video state
@@ -635,14 +434,86 @@ class PpppCameraClient:
         # Audio state (on-demand ref-counted)
         self.audio_streaming = False
         self._audio_clients = 0
+        self._stream_clients = 0
         self._audio_lock = threading.Lock()
         self._audio_cond = threading.Condition()
         self._audio_chunks: collections.deque[tuple[int, bytes]] = collections.deque(maxlen=128)
         self._audio_seq = 0
         self.total_audio_bytes = 0
 
+        # Strictly observed transport & frame telemetry
+        self._started_at = time.monotonic()
+        self._connected_at: float | None = None
+        self._last_frame_at: float | None = None
+        self._rx_packets = 0
+        self._tx_packets = 0
+        self._rx_bytes = 0
+        self._tx_bytes = 0
+        self._video_packets = 0
+        self._audio_packets = 0
+        self._dropped_frames = 0
+        self._corrupt_frames = 0
+        self._reconnect_count = 0
+        self._rx_window: collections.deque[tuple[float, int]] = collections.deque(maxlen=512)
+        self._backoff_seconds = _BASE_BACKOFF_SECONDS
+
         self._last_rx = 0.0
         self._last_alive_tx = 0.0
+
+    def is_stopped(self) -> bool:
+        return self._stop.is_set()
+
+    def _notify_state_change(self) -> None:
+        with self._event_cond:
+            self._event_seq += 1
+            self._event_cond.notify_all()
+
+    def wait_for_state_change(self, last_seq: int = 0, timeout: float = 1.5) -> int:
+        with self._event_cond:
+            self._event_cond.wait_for(
+                lambda: self._event_seq > last_seq or self._stop.is_set(),
+                timeout=timeout,
+            )
+            return self._event_seq
+
+    def acquire_stream(self) -> None:
+        with self._state_lock:
+            self._stream_clients += 1
+        self._notify_state_change()
+
+    def release_stream(self) -> None:
+        with self._state_lock:
+            self._stream_clients = max(0, self._stream_clients - 1)
+        self._notify_state_change()
+
+    def _record_error(self, exc_or_err: BaseException | dict[str, Any], *, log_level: int = logging.WARNING) -> dict[str, Any]:
+        if isinstance(exc_or_err, dict):
+            err_dict = redact_mapping(exc_or_err)
+        else:
+            err_dict = structured_error_from_exception(exc_or_err)
+        entry = {
+            "timestamp": datetime.datetime.now(tz=datetime.timezone.utc).isoformat(timespec="seconds"),
+            **err_dict,
+        }
+        with self._state_lock:
+            self.last_error = str(entry.get("message", ""))
+            self._recent_errors.appendleft(entry)
+        log.log(
+            log_level,
+            "PPPP session error: %s",
+            entry.get("message", ""),
+            extra={
+                "error_code": entry.get("code"),
+                "category": entry.get("category"),
+                "details": entry.get("details"),
+            },
+        )
+        self._notify_state_change()
+        return entry
+
+    def get_recent_errors(self) -> list[dict[str, Any]]:
+        with self._state_lock:
+            return list(self._recent_errors)
 
     def add_frame_listener(self, fn: Callable[[bytes], None]) -> None:
         with self._listener_lock:
@@ -658,37 +529,54 @@ class PpppCameraClient:
         if self._thread and self._thread.is_alive():
             return
         self._stop.clear()
+        self._reconnect_req.clear()
         self._thread = threading.Thread(target=self._run_forever, name="pppp-client", daemon=True)
         self._thread.start()
 
+    def reconnect(self) -> None:
+        """Force an immediate clean reconnect without restarting the HTTP server."""
+        with self._state_lock:
+            self._backoff_seconds = _BASE_BACKOFF_SECONDS
+        self._reconnect_req.set()
+        self._close_socket(send_close=True)
+        self._notify_state_change()
+
     def stop(self) -> None:
         self._stop.set()
+        self._reconnect_req.set()
         with self._frame_cond:
             self._frame_cond.notify_all()
         with self._audio_cond:
             self._audio_cond.notify_all()
+        self._notify_state_change()
         self._close_socket(send_close=True)
         if self._thread:
             self._thread.join(timeout=2.0)
 
     def _close_socket(self, send_close: bool = False) -> None:
-        sock = self._sock
-        cam = self.camera
-        if sock and send_close and cam:
-            try:
-                sock.sendto(bytes([CAM_MAGIC, PKT_CLOSE, 0, 0]), (cam.ip, cam.port))
-            except OSError:
-                pass
-        self._sock = None
-        self.connected = False
-        self.logged_in = False
-        self.streaming = False
-        self.audio_streaming = False
+        with self._send_lock:
+            sock = self._sock
+            cam = self.camera
+            enc = self.active_encryption
+            if sock and send_close and cam:
+                try:
+                    pkt = encode_transport_packet(bytes([CAM_MAGIC, PKT_CLOSE, 0, 0]), enc)
+                    sock.sendto(pkt, (cam.ip, cam.port))
+                except OSError:
+                    pass
+            self._sock = None
+        with self._state_lock:
+            self.connected = False
+            self.logged_in = False
+            self.streaming = False
+            self.audio_streaming = False
+            self._connected_at = None
         if sock:
             try:
                 sock.close()
             except OSError:
                 pass
+        self._notify_state_change()
 
     def _reset_video_state(self) -> None:
         self._video_chunks.clear()
@@ -701,8 +589,12 @@ class PpppCameraClient:
     def _send_raw(self, data: bytes) -> None:
         with self._send_lock:
             if not self._sock or not self.camera:
-                raise RuntimeError("Camera session is not connected")
-            self._sock.sendto(data, (self.camera.ip, self.camera.port))
+                raise ProtocolError("Camera session is not connected", code="PROTO_NOT_CONNECTED")
+            wire = encode_transport_packet(data, self.active_encryption)
+            self._sock.sendto(wire, (self.camera.ip, self.camera.port))
+        with self._state_lock:
+            self._tx_packets += 1
+            self._tx_bytes += len(wire)
 
     def _effective_password(self) -> str:
         if self.password:
@@ -710,6 +602,35 @@ class PpppCameraClient:
         if self.camera:
             return self.camera.family["default_password"]
         return "6666" if self.active_protocol == "json" else "admin"
+
+    def _register_waiter(self, key: int) -> tuple[threading.Event, list[Any]]:
+        entry: tuple[threading.Event, list[Any]] = (threading.Event(), [])
+        with self._waiter_lock:
+            self._waiters.setdefault(key, []).append(entry)
+        return entry
+
+    def _unregister_waiter(self, key: int, entry: tuple[threading.Event, list[Any]]) -> None:
+        with self._waiter_lock:
+            lst = self._waiters.get(key)
+            if not lst:
+                return
+            try:
+                lst.remove(entry)
+            except ValueError:
+                pass
+            if not lst:
+                self._waiters.pop(key, None)
+
+    def _resolve_waiter(self, key: int, value: Any) -> None:
+        with self._waiter_lock:
+            lst = self._waiters.get(key)
+            if not lst:
+                return
+            ev, box = lst.pop(0)
+            if not lst:
+                self._waiters.pop(key, None)
+        box.append(value)
+        ev.set()
 
     def send_binary_cmd(
         self,
@@ -719,32 +640,30 @@ class PpppCameraClient:
         expect_ack_cmd: int | None = None,
         timeout: float = 3.0,
     ) -> tuple[bytes, bytes] | None:
-        waiter_ev: threading.Event | None = None
-        box: list[Any] = []
-        if expect_ack_cmd is not None:
-            waiter_ev = threading.Event()
-            with self._waiter_lock:
-                self._waiters[expect_ack_cmd] = (waiter_ev, box)
+        entry = self._register_waiter(expect_ack_cmd) if expect_ack_cmd is not None else None
+        try:
+            with self._send_lock:
+                if not self._sock or not self.camera:
+                    raise ProtocolError("Camera session is not connected", code="PROTO_NOT_CONNECTED")
+                body = struct.pack("<2s3H", START_CMD, cmd, len(payload) + 4, dest) + self._ticket
+                if payload:
+                    body += xq_encode(payload, 4)
+                drw = struct.pack(">BBHBBH", CAM_MAGIC, PKT_DRW, 4 + len(body), 0xD1, 0, self._out_idx) + body
+                self._out_idx = (self._out_idx + 1) & 0xFFFF
+                wire = encode_transport_packet(drw, self.active_encryption)
+                self._sock.sendto(wire, (self.camera.ip, self.camera.port))
+            with self._state_lock:
+                self._tx_packets += 1
+                self._tx_bytes += len(wire)
 
-        with self._send_lock:
-            if not self._sock or not self.camera:
-                raise RuntimeError("Camera session is not connected")
-            body = struct.pack("<2s3H", START_CMD, cmd, len(payload) + 4, dest) + self._ticket
-            if payload:
-                body += xq_encode(payload, 4)
-            drw = struct.pack(">BBHBBH", CAM_MAGIC, PKT_DRW, 4 + len(body), 0xD1, 0, self._out_idx) + body
-            self._out_idx = (self._out_idx + 1) & 0xFFFF
-            self._sock.sendto(drw, (self.camera.ip, self.camera.port))
-
-        if waiter_ev is not None:
-            try:
+            if entry is not None:
+                waiter_ev, box = entry
                 if waiter_ev.wait(timeout=timeout) and box:
                     return box[0]
-                return None
-            finally:
-                with self._waiter_lock:
-                    self._waiters.pop(expect_ack_cmd, None)
-        return None
+            return None
+        finally:
+            if expect_ack_cmd is not None and entry is not None:
+                self._unregister_waiter(expect_ack_cmd, entry)
 
     def send_json_cmd(
         self,
@@ -754,51 +673,64 @@ class PpppCameraClient:
         timeout: float = 3.0,
         **kwargs: Any,
     ) -> dict[str, Any] | None:
-        waiter_ev: threading.Event | None = None
-        box: list[Any] = []
-        if expect_response:
-            waiter_ev = threading.Event()
-            with self._waiter_lock:
-                self._waiters[cmd_id] = (waiter_ev, box)
+        entry = self._register_waiter(cmd_id) if expect_response else None
+        try:
+            payload_obj = {
+                "pro": pro,
+                "cmd": cmd_id,
+                "user": self.username,
+                "pwd": self._effective_password(),
+                "devmac": "0000",
+                **kwargs,
+            }
+            raw_json = json.dumps(payload_obj).encode("utf-8")
+            body = JSON_PREAMBLE + struct.pack("<I", len(raw_json)) + raw_json
+            with self._send_lock:
+                if not self._sock or not self.camera:
+                    raise ProtocolError("Camera session is not connected", code="PROTO_NOT_CONNECTED")
+                drw = struct.pack(">BBHBBH", CAM_MAGIC, PKT_DRW, 4 + len(body), 0xD1, 0, self._out_idx) + body
+                self._out_idx = (self._out_idx + 1) & 0xFFFF
+                wire = encode_transport_packet(drw, self.active_encryption)
+                self._sock.sendto(wire, (self.camera.ip, self.camera.port))
+            with self._state_lock:
+                self._tx_packets += 1
+                self._tx_bytes += len(wire)
 
-        payload_obj = {
-            "pro": pro,
-            "cmd": cmd_id,
-            "user": self.username,
-            "pwd": self._effective_password(),
-            "devmac": "0000",
-            **kwargs,
-        }
-        raw_json = json.dumps(payload_obj).encode("utf-8")
-        body = JSON_PREAMBLE + struct.pack("<I", len(raw_json)) + raw_json
-        with self._send_lock:
-            if not self._sock or not self.camera:
-                raise RuntimeError("Camera session is not connected")
-            drw = struct.pack(">BBHBBH", CAM_MAGIC, PKT_DRW, 4 + len(body), 0xD1, 0, self._out_idx) + body
-            self._out_idx = (self._out_idx + 1) & 0xFFFF
-            self._sock.sendto(drw, (self.camera.ip, self.camera.port))
-
-        if waiter_ev is not None:
-            try:
+            if entry is not None:
+                waiter_ev, box = entry
                 if waiter_ev.wait(timeout=timeout) and box:
                     return box[0]
-                return None
-            finally:
-                with self._waiter_lock:
-                    self._waiters.pop(cmd_id, None)
-        return None
+            return None
+        finally:
+            if entry is not None:
+                self._unregister_waiter(cmd_id, entry)
 
     def _run_forever(self) -> None:
+        first_attempt = True
         while not self._stop.is_set():
+            self._reconnect_req.clear()
+            if not first_attempt:
+                with self._state_lock:
+                    self._reconnect_count += 1
+            first_attempt = False
             try:
                 self._connect_and_serve()
             except Exception as exc:
-                self.last_error = str(exc)
-                log.warning("PPPP session error: %s", exc)
+                self._record_error(exc, log_level=logging.WARNING)
             finally:
                 self._close_socket(send_close=True)
-            if not self._stop.is_set():
-                time.sleep(1.5)
+
+            if self._stop.is_set():
+                break
+            if self._reconnect_req.is_set():
+                self._reconnect_req.clear()
+                continue
+            # Bounded exponential backoff interruptible immediately by reconnect() or stop()
+            delay = self._backoff_seconds
+            self._backoff_seconds = min(_MAX_BACKOFF_SECONDS, round(self._backoff_seconds * 1.8, 2))
+            deadline = time.monotonic() + delay
+            while time.monotonic() < deadline and not self._stop.is_set() and not self._reconnect_req.is_set():
+                time.sleep(0.1)
 
     def _connect_and_serve(self) -> None:
         if self.on_before_connect:
@@ -818,53 +750,80 @@ class PpppCameraClient:
         self._rdy_event.clear()
 
         sock = _bind_udp_socket(iface=self.iface)
-        self._sock = sock
-        cam = discover_camera(target_ip=self.camera_ip, iface=self.iface, timeout=3.0, sock=sock)
-        self.camera = cam
-        self.last_error = None
-
-        if self.protocol_mode == "auto":
-            self.active_protocol = cam.family["protocol"]
-        else:
-            self.active_protocol = self.protocol_mode
+        with self._send_lock:
+            self._sock = sock
+        cam = discover_camera(
+            target_ip=self.camera_ip,
+            iface=self.iface,
+            timeout=3.0,
+            sock=sock,
+            discovery_port=self.discovery_port,
+        )
+        with self._state_lock:
+            self.camera = cam
+            self.last_error = None
+            self.active_encryption = cam.encryption
+            if self.protocol_mode == "auto":
+                self.active_protocol = cam.family["protocol"]
+            else:
+                self.active_protocol = self.protocol_mode
         log.info(
-            "Discovered camera %s at %s:%d (protocol=%s)",
+            "Discovered camera %s at %s:%d (protocol=%s, encryption=%s)",
             cam.uid_dashed,
             cam.ip,
             cam.port,
             self.active_protocol,
+            self.active_encryption,
         )
 
         # Open conntrack & complete PPPP handshake
         self._send_raw(struct.pack(">BBH", CAM_MAGIC, PKT_PUNCH_PKT, len(cam.uid_bytes)) + cam.uid_bytes)
         if self.active_protocol == "binary":
             self._send_raw(struct.pack(">BBH", CAM_MAGIC, PKT_P2P_RDY, len(cam.uid_bytes)) + cam.uid_bytes)
-        self.connected = True
+        with self._state_lock:
+            self.connected = True
+            self._connected_at = time.monotonic()
+        self._notify_state_change()
         self._last_rx = time.monotonic()
         self._last_alive_tx = time.monotonic()
 
-        ready_thread = threading.Thread(target=self._bootstrap_session, daemon=True)
+        ready_thread = threading.Thread(target=self._bootstrap_session, name="pppp-bootstrap", daemon=True)
         ready_thread.start()
 
         sock.settimeout(0.25)
-        while not self._stop.is_set() and self._sock is sock:
+        while not self._stop.is_set() and not self._reconnect_req.is_set() and self._sock is sock:
             now = time.monotonic()
             if now - self._last_alive_tx >= 5.0:
                 self._send_raw(bytes([CAM_MAGIC, PKT_P2P_ALIVE, 0, 0]))
                 self._last_alive_tx = now
             if now - self._last_rx > 15.0:
-                raise TimeoutError("Camera keepalive timeout (no packets for 15s)")
+                raise DeviceTimeoutError(
+                    "Camera keepalive timeout (no packets for 15s)",
+                    code="PROTO_KEEPALIVE_TIMEOUT",
+                    details={"camera_ip": cam.ip, "iface": self.iface or ""},
+                )
 
             try:
-                data, _addr = sock.recvfrom(4096)
+                raw_data, _addr = sock.recvfrom(4096)
             except socket.timeout:
                 continue
             except OSError:
                 break
 
-            if len(data) < 4 or data[0] != CAM_MAGIC:
+            decoded_pair = decode_transport_packet(raw_data, self.active_encryption)
+            if decoded_pair is None:
                 continue
-            self._last_rx = time.monotonic()
+            _, data = decoded_pair
+            now_rx = time.monotonic()
+            self._last_rx = now_rx
+            with self._state_lock:
+                self._rx_packets += 1
+                self._rx_bytes += len(raw_data)
+                self._rx_window.append((now_rx, len(raw_data)))
+                cutoff = now_rx - 3.0
+                while self._rx_window and self._rx_window[0][0] < cutoff:
+                    self._rx_window.popleft()
+
             pkt_type = data[1]
             plen = struct.unpack_from(">H", data, 2)[0]
 
@@ -886,37 +845,84 @@ class PpppCameraClient:
                 if ch == 0:
                     self._handle_cmd_drw(payload)
                 elif ch == 1:
+                    with self._state_lock:
+                        self._video_packets += 1
                     self._handle_video_drw(ridx, payload)
                 elif ch == 2:
+                    with self._state_lock:
+                        self._audio_packets += 1
                     self._handle_audio_drw(payload)
 
     def _bootstrap_session(self) -> None:
-        self._rdy_event.wait(timeout=1.5)
-        time.sleep(0.1)
-        if not self.connected:
+        try:
+            self._rdy_event.wait(timeout=1.5)
+            time.sleep(0.1)
+            if not self.connected or self._stop.is_set():
+                return
+
+            if self.active_protocol == "json":
+                self._bootstrap_json_session()
+            else:
+                self._bootstrap_binary_session()
+        except Exception as exc:
+            if not self._stop.is_set():
+                self._record_error(exc, log_level=logging.WARNING)
+
+    def _bootstrap_json_session(self) -> None:
+        uid = self.camera.uid_dashed if self.camera else "?"
+        res = self.send_json_cmd(JSON_CMD_CHECK_USER, "check_user", expect_response=True, timeout=3.0)
+        if res is None:
+            self._record_error(
+                AuthenticationError(
+                    f"JSON login timed out for {uid} (no check_user reply).",
+                    code="AUTH_TIMEOUT",
+                    details={"protocol": "json", "camera_uid": uid},
+                ),
+                log_level=logging.ERROR,
+            )
+            return
+        if res.get("result") != 0:
+            self._record_error(
+                AuthenticationError(
+                    f"JSON authentication failed for {uid} (result={res.get('result')}).",
+                    code="AUTH_FAILED",
+                    details={"protocol": "json", "camera_uid": uid, "result": res.get("result")},
+                ),
+                log_level=logging.ERROR,
+            )
             return
 
-        if self.active_protocol == "json":
-            res = self.send_json_cmd(JSON_CMD_CHECK_USER, "check_user", expect_response=True, timeout=3.0)
-            if res and res.get("result") == 0:
-                self.logged_in = True
-                log.info("Logged in (JSON) to %s", self.camera.uid_dashed if self.camera else "?")
-            parms = self.send_json_cmd(JSON_CMD_GET_PARMS, "get_parms", expect_response=True, timeout=3.0)
-            if parms:
+        with self._state_lock:
+            self.logged_in = True
+            self._backoff_seconds = _BASE_BACKOFF_SECONDS
+        log.info("Logged in (JSON) to %s", uid)
+        self._notify_state_change()
+
+        parms = self.send_json_cmd(JSON_CMD_GET_PARMS, "get_parms", expect_response=True, timeout=3.0)
+        if parms:
+            safe_parms = redact_mapping(parms)
+            with self._state_lock:
                 self.status = {
-                    "firmware": parms.get("sysver") or parms.get("mcuver") or "",
-                    "sensor": parms.get("sensor", ""),
-                    "bat_level_mv": parms.get("batValue"),
-                    "ir_cut": parms.get("icut", 0),
-                    "lamp": parms.get("lamp", 0),
-                    "raw_json": parms,
+                    "firmware": safe_parms.get("sysver") or safe_parms.get("mcuver") or "",
+                    "mcu_version": safe_parms.get("mcuver", ""),
+                    "sensor": safe_parms.get("sensor", ""),
+                    "bat_level_mv": safe_parms.get("batValue"),
+                    "bat_status": safe_parms.get("batStatus"),
+                    "signal": safe_parms.get("signal"),
+                    "rotmir": safe_parms.get("rotmir", 0),
+                    "ir_cut": safe_parms.get("icut", 0),
+                    "lamp": safe_parms.get("lamp", 0),
+                    "raw_json": safe_parms,
                 }
-            if self.auto_stream:
-                self.send_json_cmd(JSON_CMD_STREAM, "stream", video=1)
+            self._notify_state_change()
+        if self.auto_stream:
+            self.send_json_cmd(JSON_CMD_STREAM, "stream", video=1)
+            with self._state_lock:
                 self.streaming = True
-            return
+            self._notify_state_change()
 
-        # Binary protocol bootstrap
+    def _bootstrap_binary_session(self) -> None:
+        uid = self.camera.uid_dashed if self.camera else "?"
         cred_payload = struct.pack(
             ">32s128s",
             self.username.encode("utf-8"),
@@ -925,39 +931,85 @@ class PpppCameraClient:
         resp = self.send_binary_cmd(
             CMD_SYSTEM_USER_CHK, cred_payload, dest=0x00FF, expect_ack_cmd=ACK_SYSTEM_USER_CHK, timeout=3.0
         )
-        if resp:
-            _tok, rdata = resp
-            if len(rdata) >= 8:
-                self._ticket = rdata[4:8]
-                self.logged_in = True
-                log.info("Logged in to %s (ticket=%s)", self.camera.uid_dashed if self.camera else "?", self._ticket.hex())
+        if resp is None:
+            self._record_error(
+                AuthenticationError(
+                    f"Binary login timed out for {uid} (no ACK_SYSTEM_USER_CHK reply).",
+                    code="AUTH_TIMEOUT",
+                    details={"protocol": "binary", "camera_uid": uid},
+                ),
+                log_level=logging.ERROR,
+            )
+            return
+
+        _tok, rdata = resp
+        if len(rdata) < 8:
+            self._record_error(
+                AuthenticationError(
+                    f"Binary authentication failed for {uid} (malformed ACK_SYSTEM_USER_CHK length={len(rdata)}).",
+                    code="AUTH_FAILED",
+                    details={"protocol": "binary", "camera_uid": uid},
+                ),
+                log_level=logging.ERROR,
+            )
+            return
+
+        auth_result = struct.unpack_from("<i", rdata, 0)[0]
+        if auth_result != 0:
+            status_name = describe_binary_ack_status(auth_result)
+            self._record_error(
+                AuthenticationError(
+                    f"Binary authentication failed for {uid} (result={auth_result}, {status_name}).",
+                    code="AUTH_FAILED",
+                    details={"protocol": "binary", "camera_uid": uid, "result": auth_result, "status": status_name},
+                ),
+                log_level=logging.ERROR,
+            )
+            return
+
+        self._ticket = rdata[4:8]
+        with self._state_lock:
+            self.logged_in = True
+            self._backoff_seconds = _BASE_BACKOFF_SECONDS
+        log.info("Logged in (binary) to %s", uid)
+        self._notify_state_change()
+
         st = self.send_binary_cmd(CMD_SYSTEM_STATUS_GET, expect_ack_cmd=ACK_SYSTEM_STATUS_GET, timeout=2.5)
         if st:
-            self.status = parse_dev_status(st[1])
+            parsed_status = parse_dev_status(st[1])
+            with self._state_lock:
+                self.status = parsed_status
+            self._notify_state_change()
         if self.auto_stream:
             if self.resolution != "hd":
                 self.set_resolution(self.resolution, wait_ack=True)
-            self.send_binary_cmd(CMD_PEER_LIVEVIDEO_START, expect_ack_cmd=ACK_PEER_LIVEVIDEO_START, timeout=2.5)
-            self.streaming = True
+            ack = self.send_binary_cmd(
+                CMD_PEER_LIVEVIDEO_START, expect_ack_cmd=ACK_PEER_LIVEVIDEO_START, timeout=2.5
+            )
+            if ack is not None:
+                with self._state_lock:
+                    self.streaming = True
+                self._notify_state_change()
+            else:
+                log.warning("No ACK_PEER_LIVEVIDEO_START received from %s; awaiting video packets", uid)
         with self._audio_lock:
             if self._audio_clients > 0:
                 self.send_binary_cmd(CMD_PEER_LIVEAUDIO_START)
-                self.audio_streaming = True
+                with self._state_lock:
+                    self.audio_streaming = True
 
     def _handle_cmd_drw(self, payload: bytes) -> None:
         if len(payload) >= 12 and payload[:2] == JSON_START_CMD:
+            jlen = struct.unpack_from("<I", payload, 4)[0]
+            raw_slice = payload[8 : 8 + jlen] if 0 < jlen <= len(payload) - 8 else payload[8:]
             try:
-                obj = json.loads(payload[8:].decode("utf-8", errors="ignore").rstrip("\x00"))
-                cmd_id = obj.get("cmd")
-                if isinstance(cmd_id, int):
-                    with self._waiter_lock:
-                        entry = self._waiters.get(cmd_id)
-                        if entry:
-                            ev, box = entry
-                            box.append(obj)
-                            ev.set()
+                obj = json.loads(raw_slice.decode("utf-8", errors="ignore").rstrip("\x00"))
+                if isinstance(obj, dict):
+                    cmd_id = obj.get("cmd")
+                    if isinstance(cmd_id, int):
+                        self._resolve_waiter(cmd_id, obj)
             except ValueError:
-                pass
+                log.debug("Ignoring malformed JSON control payload (%d bytes)", len(raw_slice))
             return
 
         if len(payload) < 12 or payload[:2] != START_CMD:
@@ -965,12 +1017,7 @@ class PpppCameraClient:
         _, rcmd, _rlen, _rdest = struct.unpack_from("<2s3H", payload, 0)
         rtok = payload[8:12]
         rdata = xq_decode(payload[12:], 4) if len(payload) > 12 else b""
-        with self._waiter_lock:
-            entry = self._waiters.get(rcmd)
-            if entry:
-                ev, box = entry
-                box.append((rtok, rdata))
-                ev.set()
+        self._resolve_waiter(rcmd, (rtok, rdata))
 
     def _handle_audio_drw(self, payload: bytes) -> None:
         if payload.startswith(VIDEO_MARKER) and len(payload) >= 0x20:
@@ -987,6 +1034,8 @@ class PpppCameraClient:
     def _handle_video_drw(self, raw_idx: int, payload: bytes) -> None:
         # Handle FTYC muxed audio packets inside DRW channel 1 (stream type 0x06)
         if payload.startswith(VIDEO_MARKER) and len(payload) >= 0x20 and payload[4] == 0x06:
+            with self._state_lock:
+                self._audio_packets += 1
             self._handle_audio_drw(payload[0x20:])
             return
 
@@ -1006,10 +1055,18 @@ class PpppCameraClient:
             expected_len = struct.unpack_from("<I", payload, 16)[0]
             self._video_expected_len[full_idx] = expected_len
             self._video_chunks[full_idx] = payload[0x20:]
-            if not self._video_boundaries or full_idx > self._video_boundaries[-1]:
-                self._video_boundaries.append(full_idx)
+            pos = bisect.bisect_left(self._video_boundaries, full_idx)
+            if pos == len(self._video_boundaries) or self._video_boundaries[pos] != full_idx:
+                self._video_boundaries.insert(pos, full_idx)
         else:
             self._video_chunks[full_idx] = payload
+
+        # Guard against unbounded memory growth if a malformed stream sends no markers
+        if len(self._video_chunks) > MAX_PENDING_VIDEO_CHUNKS:
+            oldest = sorted(self._video_chunks)[: len(self._video_chunks) - MAX_PENDING_VIDEO_CHUNKS // 2]
+            for k in oldest:
+                self._video_chunks.pop(k, None)
+                self._video_expected_len.pop(k, None)
 
         self._try_assemble_frame()
 
@@ -1043,30 +1100,39 @@ class PpppCameraClient:
                 self._frame_times = [t for t in self._frame_times if t >= cutoff]
                 if len(self._frame_times) >= 2:
                     span = self._frame_times[-1] - self._frame_times[0]
-                    self.fps = round((len(self._frame_times) - 1) / span, 1) if span > 0 else 0.0
-                self.last_frame_bytes = len(frame)
-                self.total_frames += 1
+                    fps_val = round((len(self._frame_times) - 1) / span, 1) if span > 0 else 0.0
+                else:
+                    fps_val = self.fps
 
-                # Motion activity telemetry
                 score = compute_motion_score(self._latest_frame, frame)
-                self.motion_score = score
-                if score >= self.motion_threshold:
-                    ts = time.time()
-                    if self.last_motion_at is None or (ts - self.last_motion_at) >= 2.0:
-                        self.last_motion_at = ts
-                        self.motion_events.appendleft(
-                            {
-                                "timestamp": datetime.datetime.fromtimestamp(ts).strftime("%H:%M:%S"),
-                                "epoch": round(ts, 2),
-                                "score": score,
-                                "frame_bytes": len(frame),
-                            }
-                        )
+                motion_triggered = False
+                with self._state_lock:
+                    self.streaming = True
+                    self.fps = fps_val
+                    self.last_frame_bytes = len(frame)
+                    self.total_frames += 1
+                    self._last_frame_at = now
+                    self.motion_score = score
+                    if score >= self.motion_threshold:
+                        ts = time.time()
+                        if self.last_motion_at is None or (ts - self.last_motion_at) >= 2.0:
+                            self.last_motion_at = ts
+                            motion_triggered = True
+                            self.motion_events.appendleft(
+                                {
+                                    "timestamp": datetime.datetime.fromtimestamp(ts).strftime("%H:%M:%S"),
+                                    "epoch": round(ts, 2),
+                                    "score": score,
+                                    "frame_bytes": len(frame),
+                                }
+                            )
 
                 with self._frame_cond:
                     self._latest_frame = frame
                     self._frame_seq += 1
                     self._frame_cond.notify_all()
+                if motion_triggered or self.total_frames == 1:
+                    self._notify_state_change()
 
                 with self._listener_lock:
                     listeners = list(self._frame_listeners)
@@ -1074,10 +1140,20 @@ class PpppCameraClient:
                     try:
                         fn(frame)
                     except Exception:
-                        log.debug("Frame listener error", exc_info=True)
+                        log.warning("Frame listener error", exc_info=True)
+            else:
+                self._last_published_idx = start_idx
+                with self._state_lock:
+                    self._corrupt_frames += 1
 
         prune_before = start_idx
         if len(self._video_boundaries) > 4:
+            # Count any dropped boundaries that were never published
+            evicted = self._video_boundaries[:-3]
+            dropped_now = sum(1 for b in evicted if b > self._last_published_idx)
+            if dropped_now:
+                with self._state_lock:
+                    self._dropped_frames += dropped_now
             prune_before = self._video_boundaries[-3]
             self._video_boundaries = self._video_boundaries[-3:]
         for k in [k for k in self._video_chunks if k < prune_before]:
@@ -1105,9 +1181,11 @@ class PpppCameraClient:
             if self._audio_clients == 1 and self.connected and self.active_protocol == "binary":
                 try:
                     self.send_binary_cmd(CMD_PEER_LIVEAUDIO_START)
-                    self.audio_streaming = True
-                except Exception:
-                    pass
+                    with self._state_lock:
+                        self.audio_streaming = True
+                except Exception as exc:
+                    log.warning("Failed to start live audio stream: %s", redact_text(str(exc)))
+        self._notify_state_change()
 
     def release_audio(self) -> None:
         with self._audio_lock:
@@ -1115,9 +1193,11 @@ class PpppCameraClient:
             if self._audio_clients == 0 and self.connected and self.active_protocol == "binary":
                 try:
                     self.send_binary_cmd(CMD_PEER_LIVEAUDIO_STOP)
-                except Exception:
-                    pass
-                self.audio_streaming = False
+                except Exception as exc:
+                    log.debug("Failed to stop live audio stream: %s", redact_text(str(exc)))
+                with self._state_lock:
+                    self.audio_streaming = False
+        self._notify_state_change()
 
     def wait_for_audio(self, last_seq: int = 0, timeout: float = 2.0) -> tuple[int, list[bytes]]:
         with self._audio_cond:
@@ -1128,32 +1208,82 @@ class PpppCameraClient:
             chunks = [data for seq, data in self._audio_chunks if seq > last_seq]
             return self._audio_seq, chunks
 
-    # --- High-level camera controls -----------------------------------------
+    # --- High-level camera controls & telemetry -----------------------------
+
+    def _compute_bitrate_kbps_locked(self, now: float) -> float:
+        cutoff = now - 3.0
+        while self._rx_window and self._rx_window[0][0] < cutoff:
+            self._rx_window.popleft()
+        if len(self._rx_window) < 2:
+            return 0.0
+        span = max(0.25, now - self._rx_window[0][0])
+        total_bytes = sum(sz for _ts, sz in self._rx_window)
+        return round((total_bytes * 8.0) / (span * 1000.0), 1)
 
     def get_info(self) -> dict[str, Any]:
-        return {
-            "connected": self.connected,
-            "logged_in": self.logged_in,
-            "streaming": self.streaming,
-            "audio_streaming": self.audio_streaming,
-            "audio_codec": self.audio_codec,
-            "protocol": self.active_protocol,
-            "fps": self.fps,
-            "last_frame_bytes": self.last_frame_bytes,
-            "total_frames": self.total_frames,
-            "total_audio_bytes": self.total_audio_bytes,
-            "resolution": self.resolution,
-            "motion_score": self.motion_score,
-            "motion_threshold": self.motion_threshold,
-            "motion_events": list(self.motion_events)[:10],
-            "last_error": self.last_error,
-            "camera": self.camera.to_dict() if self.camera else None,
-            "status": self.status,
-            "iface": self.iface,
-        }
+        now = time.monotonic()
+        with self._state_lock:
+            bitrate = self._compute_bitrate_kbps_locked(now)
+            uptime_s = round(max(0.0, now - self._started_at), 1)
+            session_uptime_s = round(max(0.0, now - self._connected_at), 1) if self._connected_at else 0.0
+            last_frame_age = round(max(0.0, now - self._last_frame_at), 1) if self._last_frame_at else None
+            return {
+                "connected": self.connected,
+                "logged_in": self.logged_in,
+                "streaming": self.streaming,
+                "audio_streaming": self.audio_streaming,
+                "audio_codec": self.audio_codec,
+                "protocol": self.active_protocol,
+                "encryption": self.active_encryption,
+                "fps": self.fps,
+                "last_frame_bytes": self.last_frame_bytes,
+                "total_frames": self.total_frames,
+                "total_audio_bytes": self.total_audio_bytes,
+                "resolution": self.resolution,
+                "motion_score": self.motion_score,
+                "motion_threshold": self.motion_threshold,
+                "motion_events": list(self.motion_events)[:10],
+                "last_error": self.last_error,
+                "camera": self.camera.to_dict() if self.camera else None,
+                "status": dict(self.status),
+                "iface": self.iface,
+                "telemetry": {
+                    "rx_packets": self._rx_packets,
+                    "tx_packets": self._tx_packets,
+                    "rx_bytes": self._rx_bytes,
+                    "tx_bytes": self._tx_bytes,
+                    "video_packets": self._video_packets,
+                    "audio_packets": self._audio_packets,
+                    "dropped_frames": self._dropped_frames,
+                    "corrupt_frames": self._corrupt_frames,
+                    "reconnect_count": self._reconnect_count,
+                    "bitrate_kbps": bitrate,
+                    "uptime_seconds": uptime_s,
+                    "session_uptime_seconds": session_uptime_s,
+                    "last_frame_age_seconds": last_frame_age,
+                    "active_stream_clients": self._stream_clients,
+                    "active_audio_clients": self._audio_clients,
+                },
+            }
+
+    def get_diagnostics(
+        self,
+        recording_status: dict[str, Any] | None = None,
+        storage_stats: dict[str, Any] | None = None,
+        *,
+        redact_uids: bool = False,
+    ) -> dict[str, Any]:
+        """Return structured runtime diagnostics derived strictly from observed session state."""
+        return build_runtime_diagnostics(
+            client_info=self.get_info(),
+            recent_errors=self.get_recent_errors(),
+            recording_status=recording_status,
+            storage_stats=storage_stats,
+            redact_uids=redact_uids,
+        )
 
     def ptz_move(self, direction: str) -> None:
-        key = direction.lower()
+        key = (direction or "").strip().lower()
         if self.active_protocol == "json":
             if key == "stop":
                 for stop_k in ("left_stop", "right_stop", "up_stop", "down_stop"):
@@ -1168,26 +1298,37 @@ class PpppCameraClient:
             raise ValueError(f"Unknown PTZ direction: {direction}")
         self.send_binary_cmd(CMD_PASSTHROUGH_STRING_PUT, build_ptz_passthrough(PTZ_DIRECTIONS[key]))
 
+    def ptz_preset(self, action: str, slot: int) -> None:
+        """Save, recall ('goto'), or delete a PTZ preset slot (1..8) on Binary PPPP cameras."""
+        if self.active_protocol == "json":
+            raise ProtocolError(
+                "PTZ presets are only supported on Binary PPPP cameras.",
+                code="PROTO_PTZ_PRESET_UNSUPPORTED",
+                http_status=400,
+            )
+        payload = build_ptz_preset_passthrough(action, slot)
+        self.send_binary_cmd(CMD_PASSTHROUGH_STRING_PUT, payload)
+
     def ptz_stop(self) -> None:
         self.ptz_move("stop")
 
     def ptz_step(self, direction: str, duration: float = 0.3) -> None:
+        dur = validate_positive_float(duration, "duration", min_value=0.05, max_value=2.0)
         self.ptz_move(direction)
         if direction.lower() not in ("stop", "center", "original", "up_down", "left_right"):
-            time.sleep(max(0.05, min(duration, 2.0)))
+            time.sleep(dur)
             self.ptz_stop()
 
     def set_video_param(self, name: str, value: int | str, wait_ack: bool = False) -> None:
-        key = name.lower()
-        if key not in VIDEO_PARAM_IDS:
-            raise ValueError(f"Unknown video param: {name} (choose from {list(VIDEO_PARAM_IDS)})")
+        validated = validate_video_param(name, value)
+        key = name.strip().lower()
         if key == "resolution":
-            self.set_resolution(str(value), wait_ack=wait_ack)
+            self.set_resolution(str(validated), wait_ack=wait_ack)
             return
         if key == "rotate":
-            self.set_rotate(str(value))
+            self.set_rotate(str(validated))
             return
-        int_val = int(value)
+        int_val = int(validated)
         if self.active_protocol == "json":
             self.send_json_cmd(JSON_CMD_DEV_CONTROL, "dev_control", **{key: int_val})
             return
@@ -1200,10 +1341,9 @@ class PpppCameraClient:
         )
 
     def set_resolution(self, name: str, wait_ack: bool = False) -> None:
-        key = name.lower()
-        if key not in VIDEO_RESOLUTIONS:
-            raise ValueError(f"Unknown resolution: {name} (choose from {list(VIDEO_RESOLUTIONS)})")
-        self.resolution = key
+        key = validate_resolution(name)
+        with self._state_lock:
+            self.resolution = key
         if self.active_protocol == "json":
             mode = 1 if VIDEO_RESOLUTIONS[key] >= 1 else 2
             self.send_json_cmd(JSON_CMD_STREAM, "stream", video=mode)
@@ -1217,9 +1357,7 @@ class PpppCameraClient:
         )
 
     def set_rotate(self, mode: str) -> None:
-        key = mode.lower()
-        if key not in VIDEO_ROTATIONS:
-            raise ValueError(f"Unknown rotation: {mode} (choose from {list(VIDEO_ROTATIONS)})")
+        key = str(validate_video_param("rotate", mode))
         if self.active_protocol == "json":
             self.send_json_cmd(JSON_CMD_DEV_CONTROL, "dev_control", rotmir=VIDEO_ROTATIONS[key])
             return
@@ -1228,18 +1366,21 @@ class PpppCameraClient:
 
     def toggle_white_light(self) -> None:
         if self.active_protocol == "json":
-            cur = int(self.status.get("lamp", 0))
-            nxt = 0 if cur else 1
-            self.status["lamp"] = nxt
-            self.send_json_cmd(JSON_CMD_SET_WHITELIGHT, "set_whitelight", status=nxt)
+            with self._state_lock:
+                cur = int(self.status.get("lamp", 0))
+                nxt = 0 if cur else 1
+                self.status["lamp"] = nxt
+            # Documented JSON command uses camelCase "set_whiteLight" (verified in aiopppp)
+            self.send_json_cmd(JSON_CMD_SET_WHITELIGHT, "set_whiteLight", status=nxt)
             return
         self.send_binary_cmd(CMD_PEER_LIGHTFILL_ONOFF)
 
     def toggle_ir(self) -> None:
         if self.active_protocol == "json":
-            cur = int(self.status.get("ir_cut", 0))
-            nxt = 0 if cur else 1
-            self.status["ir_cut"] = nxt
+            with self._state_lock:
+                cur = int(self.status.get("ir_cut", 0))
+                nxt = 0 if cur else 1
+                self.status["ir_cut"] = nxt
             self.send_json_cmd(JSON_CMD_DEV_CONTROL, "dev_control", icut=nxt)
             return
         self.send_binary_cmd(CMD_PEER_IRCUT_ONOFF)
@@ -1251,13 +1392,31 @@ class PpppCameraClient:
         if self.active_protocol == "binary":
             payload = struct.pack("<Ii8x64s", int(now.timestamp()), tz_west, b"time.windows.com")
             self.send_binary_cmd(CMD_SYSTEM_DATETIME_SET, payload)
-        return {"timestamp": int(now.timestamp()), "tz_west_seconds": tz_west}
+            return {
+                "timestamp": int(now.timestamp()),
+                "tz_west_seconds": tz_west,
+                "supported": True,
+                "synced": True,
+            }
+        log.info(
+            "Clock sync is not supported on JSON PPPP cameras",
+            extra={"error_code": "PROTO_CLOCK_UNSUPPORTED", "category": "protocol"},
+        )
+        return {
+            "timestamp": int(now.timestamp()),
+            "tz_west_seconds": tz_west,
+            "supported": False,
+            "synced": False,
+        }
 
     def scan_wifi(self, timeout: float = 6.0) -> list[dict[str, Any]]:
         if self.active_protocol == "json":
             res = self.send_json_cmd(JSON_CMD_SCAN_WIFI, "scan_wifi", expect_response=True, timeout=timeout)
             if not res:
-                raise TimeoutError("Camera did not reply to JSON Wi-Fi scan")
+                raise DeviceTimeoutError(
+                    "Camera did not reply to JSON Wi-Fi scan",
+                    code="PROTO_WIFI_SCAN_TIMEOUT",
+                )
             nets = []
             for item in res.get("wifi_list") or res.get("list") or []:
                 nets.append(
@@ -1274,39 +1433,45 @@ class PpppCameraClient:
         was_streaming = self.streaming
         if was_streaming:
             self.send_binary_cmd(CMD_PEER_LIVEVIDEO_STOP, expect_ack_cmd=ACK_PEER_LIVEVIDEO_STOP, timeout=1.5)
-            self.streaming = False
+            with self._state_lock:
+                self.streaming = False
             time.sleep(0.2)
         try:
             resp = self.send_binary_cmd(CMD_NET_WIFI_SCAN, expect_ack_cmd=ACK_NET_WIFI_SCAN, timeout=timeout)
             if not resp:
-                raise TimeoutError("Camera did not reply to Wi-Fi scan request")
+                raise DeviceTimeoutError(
+                    "Camera did not reply to Wi-Fi scan request",
+                    code="PROTO_WIFI_SCAN_TIMEOUT",
+                )
             tok, data = resp
             count = struct.unpack("<I", tok)[0]
             return parse_wifi_scan(count, data)
         finally:
             if was_streaming and self.connected:
                 self.send_binary_cmd(CMD_PEER_LIVEVIDEO_START, expect_ack_cmd=ACK_PEER_LIVEVIDEO_START, timeout=2.0)
-                self.streaming = True
+                with self._state_lock:
+                    self.streaming = True
 
     def provision_wifi(self, ssid: str, password: str, channel: int = 0) -> bool:
-        if not ssid:
-            raise ValueError("SSID cannot be empty")
+        clean_ssid, clean_pwd = validate_wifi_credentials(ssid, password)
+        ch = validate_wifi_channel(channel)
         if self.active_protocol == "json":
             res = self.send_json_cmd(
                 JSON_CMD_SET_WIFI,
                 "set_wifi",
                 expect_response=True,
                 timeout=4.0,
-                ssid=ssid,
-                wifipwd=password,
+                ssid=clean_ssid,
+                wifipwd=clean_pwd,
             )
             return bool(res)
 
         if self.streaming:
             self.send_binary_cmd(CMD_PEER_LIVEVIDEO_STOP, expect_ack_cmd=ACK_PEER_LIVEVIDEO_STOP, timeout=1.5)
-            self.streaming = False
+            with self._state_lock:
+                self.streaming = False
             time.sleep(0.2)
-        payload = build_wifi_provision_payload(ssid=ssid, password=password, channel=channel)
+        payload = build_wifi_provision_payload(ssid=clean_ssid, password=clean_pwd, channel=ch)
         resp = self.send_binary_cmd(
             CMD_NET_WIFISETTING_SET, payload, expect_ack_cmd=ACK_NET_WIFISETTING_SET, timeout=4.0
         )

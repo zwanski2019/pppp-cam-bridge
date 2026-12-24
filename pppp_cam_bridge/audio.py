@@ -114,9 +114,12 @@ def encode_ulaw(pcm16: bytes) -> bytes:
 
 
 def decode_g711(data: bytes, codec: str = "alaw") -> bytes:
-    if codec == "ulaw":
+    key = (codec or "").strip().lower()
+    if key == "ulaw":
         return decode_ulaw(data)
-    return decode_alaw(data)
+    if key == "alaw":
+        return decode_alaw(data)
+    raise ValueError(f"Unsupported G.711 codec: {codec!r} (expected 'alaw' or 'ulaw')")
 
 
 def build_streaming_wav_header(
@@ -125,6 +128,12 @@ def build_streaming_wav_header(
     bits_per_sample: int = 16,
 ) -> bytes:
     """Build a 44-byte RIFF/WAVE PCM header sized for continuous HTTP audio streaming."""
+    if sample_rate <= 0:
+        raise ValueError(f"sample_rate must be positive, got {sample_rate}")
+    if channels not in (1, 2):
+        raise ValueError(f"channels must be 1 or 2, got {channels}")
+    if bits_per_sample not in (8, 16, 24, 32):
+        raise ValueError(f"bits_per_sample must be one of (8, 16, 24, 32), got {bits_per_sample}")
     byte_rate = sample_rate * channels * (bits_per_sample // 8)
     block_align = channels * (bits_per_sample // 8)
     # 0x7FFFFFF0 is the largest safe positive signed 32-bit length accepted by browsers

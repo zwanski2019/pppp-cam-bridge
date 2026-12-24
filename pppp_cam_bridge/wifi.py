@@ -21,6 +21,9 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+from .config import validate_bssid, validate_freq_mhz, validate_iface_name
+from .errors import BridgePermissionError, DeviceTimeoutError, WifiBridgeError
+
 CAMERA_PREFIXES = (
     "PTZA",
     "PTZD",
@@ -58,7 +61,17 @@ class WifiNetwork:
 
 
 def _run(cmd: list[str], check: bool = True) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(cmd, text=True, capture_output=True, check=check)
+    try:
+        return subprocess.run(cmd, text=True, capture_output=True, check=check)
+    except FileNotFoundError as exc:
+        binary = cmd[0] if cmd else "<unknown>"
+        raise WifiBridgeError(
+            f"Required binary '{binary}' not found on PATH.",
+            code="SYS_BINARY_MISSING",
+            category="system",
+            remediation=f"Install the system package providing `{binary}` (`iw`, `iproute2`, or `network-manager`).",
+            details={"binary": binary},
+        ) from exc
 
 
 def _unescape_nmcli_fields(line: str) -> list[str]:
@@ -91,25 +104,10 @@ def channel_to_freq_mhz(channel: int) -> int:
     return 2412
 
 
-def scan_wifi(open_only: bool = False, rescan: bool = True) -> list[WifiNetwork]:
-    """Scan nearby Wi-Fi networks using NetworkManager (non-disruptive)."""
-    cmd = [
-        "nmcli",
-        "-t",
-        "-f",
-        "IN-USE,SSID,BSSID,SECURITY,SIGNAL,CHAN,FREQ",
-        "dev",
-        "wifi",
-        "list",
-    ]
-    if rescan:
-        cmd.extend(["--rescan", "yes"])
-    res = _run(cmd, check=False)
-    if res.returncode != 0:
-        raise RuntimeError(f"nmcli scan failed: {res.stderr.strip()}")
-
+def parse_nmcli_wifi_list(stdout: str, open_only: bool = False) -> list[WifiNetwork]:
+    """Parse ``nmcli -t -f IN-USE,SSID,BSSID,SECURITY,SIGNAL,CHAN,FREQ dev wifi list`` output."""
     results: list[WifiNetwork] = []
-    for raw in res.stdout.splitlines():
+    for raw in stdout.splitlines():
         if not raw.strip():
             continue
         parts = _unescape_nmcli_fields(raw)
@@ -159,23 +157,51 @@ def scan_wifi(open_only: bool = False, rescan: bool = True) -> list[WifiNetwork]
     return results
 
 
-def get_primary_wifi_info() -> dict[str, str]:
-    """Return the active primary Wi-Fi interface, its PHY, and MAC."""
-    res = _run(["iw", "dev"])
+def scan_wifi(open_only: bool = False, rescan: bool = True) -> list[WifiNetwork]:
+    """Scan nearby Wi-Fi networks using NetworkManager (non-disruptive)."""
+    cmd = [
+        "nmcli",
+        "-t",
+        "-f",
+        "IN-USE,SSID,BSSID,SECURITY,SIGNAL,CHAN,FREQ",
+        "dev",
+        "wifi",
+        "list",
+    ]
+    if rescan:
+        cmd.extend(["--rescan", "yes"])
+    res = _run(cmd, check=False)
+    if res.returncode != 0:
+        raise WifiBridgeError(
+            f"nmcli scan failed: {res.stderr.strip() or f'exit code {res.returncode}'}",
+            code="WIFI_SCAN_FAILED",
+            remediation="Ensure NetworkManager is running and your Wi-Fi radio is enabled (`nmcli radio wifi`).",
+        )
+    return parse_nmcli_wifi_list(res.stdout, open_only=open_only)
+
+
+def parse_primary_wifi_info(iw_dev_stdout: str) -> dict[str, str]:
+    """Parse ``iw dev`` output to find the active primary Wi-Fi interface, its PHY, and MAC."""
     current_phy = "phy0"
+    selected_phy = ""
     iface = ""
     mac = ""
     ssid = ""
+    fallback: tuple[str, str, str] | None = None
+
     cur_iface = ""
     cur_mac = ""
     cur_ssid = ""
 
     def flush() -> None:
-        nonlocal iface, mac, ssid
-        if cur_iface and cur_ssid and not iface:
-            iface, mac, ssid = cur_iface, cur_mac, cur_ssid
+        nonlocal selected_phy, iface, mac, ssid, fallback
+        if cur_iface:
+            if fallback is None:
+                fallback = (current_phy, cur_iface, cur_mac or "02:00:00:ca:fe:01")
+            if cur_ssid and not iface:
+                selected_phy, iface, mac, ssid = current_phy, cur_iface, cur_mac, cur_ssid
 
-    for line in res.stdout.splitlines():
+    for line in iw_dev_stdout.splitlines():
         s = line.strip()
         if s.startswith("phy#"):
             flush()
@@ -192,15 +218,26 @@ def get_primary_wifi_info() -> dict[str, str]:
     flush()
 
     if not iface:
-        # Fall back to first managed interface even if disconnected
-        m_iface = re.search(r"Interface\s+(\S+)", res.stdout)
-        m_mac = re.search(r"addr\s+([0-9a-f:]{17})", res.stdout, re.I)
-        if not m_iface:
-            raise RuntimeError("No wireless interface found via `iw dev`.")
-        iface = m_iface.group(1)
-        mac = m_mac.group(1) if m_mac else "02:00:00:ca:fe:01"
+        if fallback is None:
+            raise WifiBridgeError(
+                "No wireless interface found via `iw dev`.",
+                code="WIFI_NO_INTERFACE",
+                remediation="Verify a Linux nl80211 Wi-Fi adapter is present and enabled.",
+            )
+        selected_phy, iface, mac = fallback
 
-    return {"phy": current_phy, "iface": iface, "mac": mac, "ssid": ssid}
+    return {"phy": selected_phy or "phy0", "iface": iface, "mac": mac or "02:00:00:ca:fe:01", "ssid": ssid}
+
+
+def get_primary_wifi_info() -> dict[str, str]:
+    """Return the active primary Wi-Fi interface, its PHY, and MAC."""
+    res = _run(["iw", "dev"], check=False)
+    if res.returncode != 0:
+        raise WifiBridgeError(
+            f"`iw dev` failed: {res.stderr.strip() or f'exit code {res.returncode}'}",
+            code="WIFI_NO_INTERFACE",
+        )
+    return parse_primary_wifi_info(res.stdout)
 
 
 def parse_dual_sta_support(iw_list_stdout: str) -> tuple[bool, str]:
@@ -239,7 +276,10 @@ def parse_dual_sta_support(iw_list_stdout: str) -> tuple[bool, str]:
 
 def check_dual_sta_support() -> tuple[bool, str]:
     """Check whether the wireless adapter supports >=2 managed interfaces & >=2 channels."""
-    res = _run(["iw", "list"], check=False)
+    try:
+        res = _run(["iw", "list"], check=False)
+    except WifiBridgeError as exc:
+        return False, exc.message
     if res.returncode != 0:
         return False, "Unable to query `iw list`."
     return parse_dual_sta_support(res.stdout)
@@ -248,6 +288,8 @@ def check_dual_sta_support() -> tuple[bool, str]:
 def derive_local_mac(base_mac: str) -> str:
     """Derive a distinct locally-administered unicast MAC from ``base_mac``."""
     octets = [int(x, 16) for x in base_mac.split(":")]
+    if len(octets) != 6:
+        raise ValueError(f"Invalid MAC address: {base_mac!r}")
     octets[0] = (octets[0] | 0x02) & 0xFE
     octets[5] = (octets[5] + 1) & 0xFF
     return ":".join(f"{b:02x}" for b in octets)
@@ -255,12 +297,21 @@ def derive_local_mac(base_mac: str) -> str:
 
 def get_iface_state(iface: str) -> dict[str, Any]:
     """Return link SSID, IPv4, MAC, and existence for ``iface``."""
-    exists = Path(f"/sys/class/net/{iface}").exists()
-    if not exists:
-        return {"exists": False, "connected": False, "iface": iface}
+    safe_iface = validate_iface_name(iface)
+    net_dir = Path("/sys/class/net") / safe_iface
+    if not net_dir.exists():
+        return {"exists": False, "connected": False, "iface": safe_iface}
 
-    mac = Path(f"/sys/class/net/{iface}/address").read_text().strip()
-    link_out = _run(["iw", "dev", iface, "link"], check=False).stdout
+    try:
+        mac = (net_dir / "address").read_text(encoding="utf-8").strip()
+    except OSError:
+        mac = ""
+
+    try:
+        link_out = _run(["iw", "dev", safe_iface, "link"], check=False).stdout
+    except WifiBridgeError:
+        link_out = ""
+
     connected = "Connected to " in link_out
     ssid = ""
     bssid = ""
@@ -273,20 +324,25 @@ def get_iface_state(iface: str) -> dict[str, Any]:
         ssid = m_s.group(1).strip() if m_s else ""
         freq = int(m_f.group(1)) if m_f else 0
 
-    ip_out = _run(["ip", "-4", "-brief", "addr", "show", "dev", iface], check=False).stdout
+    try:
+        ip_out = _run(["ip", "-4", "-brief", "addr", "show", "dev", safe_iface], check=False).stdout
+    except WifiBridgeError:
+        ip_out = ""
+
     m_ip = re.search(r"(\d+\.\d+\.\d+\.\d+)/(\d+)", ip_out)
     ip_addr = m_ip.group(1) if m_ip else ""
     prefix = int(m_ip.group(2)) if m_ip else 0
 
     gateway = ""
-    if ip_addr and prefix:
+    if ip_addr and 0 < prefix <= 32:
         net = ipaddress.IPv4Network(f"{ip_addr}/{prefix}", strict=False)
-        gateway = str(next(net.hosts()))
+        first_host = next(net.hosts(), None)
+        gateway = str(first_host) if first_host is not None else ip_addr
 
     return {
         "exists": True,
         "connected": connected,
-        "iface": iface,
+        "iface": safe_iface,
         "mac": mac,
         "ssid": ssid,
         "bssid": bssid,
@@ -306,8 +362,65 @@ def _ip_checksum(data: bytes) -> int:
     return ~total & 0xFFFF
 
 
+def parse_dhcp_packet(dhcp: bytes, xid: int, src_ip: str) -> tuple[int, dict[str, Any]] | None:
+    """Safely parse a DHCP reply payload with strict bounds checking."""
+    if len(dhcp) < 240 or struct.unpack_from("!I", dhcp, 4)[0] != xid:
+        return None
+    yiaddr = socket.inet_ntoa(dhcp[16:20])
+    siaddr = socket.inet_ntoa(dhcp[20:24])
+
+    opts: dict[int, bytes] = {}
+    idx = 240
+    while idx < len(dhcp):
+        code = dhcp[idx]
+        if code == 255:
+            break
+        if code == 0:
+            idx += 1
+            continue
+        if idx + 1 >= len(dhcp):
+            break
+        length = dhcp[idx + 1]
+        if idx + 2 + length > len(dhcp):
+            break
+        opts[code] = dhcp[idx + 2 : idx + 2 + length]
+        idx += 2 + length
+
+    opt_type = opts.get(53, b"")
+    if not opt_type:
+        return None
+    mtype = opt_type[0]
+
+    opt_mask = opts.get(1, b"")
+    mask = socket.inet_ntoa(opt_mask) if len(opt_mask) == 4 else "255.255.255.0"
+
+    opt_router = opts.get(3, b"")
+    if len(opt_router) >= 4:
+        router = socket.inet_ntoa(opt_router[:4])
+    else:
+        router = siaddr if siaddr != "0.0.0.0" else src_ip
+
+    opt_srv = opts.get(54, b"")
+    srv = socket.inet_ntoa(opt_srv) if len(opt_srv) == 4 else src_ip
+
+    try:
+        prefix = ipaddress.IPv4Network(f"0.0.0.0/{mask}").prefixlen
+    except ValueError:
+        mask = "255.255.255.0"
+        prefix = 24
+
+    return mtype, {
+        "ip": yiaddr,
+        "mask": mask,
+        "prefix": prefix,
+        "camera_ip": router,
+        "dhcp_server": srv,
+    }
+
+
 def dhcp_lease_raw(iface: str, mac_str: str, timeout: float = 8.0) -> dict[str, Any]:
     """Perform a raw AF_PACKET DHCP Discover/Request without altering routes or DNS."""
+    safe_iface = validate_iface_name(iface)
     mac = bytes.fromhex(mac_str.replace(":", ""))
     xid = random.randint(1, 0xFFFFFFFF)
 
@@ -339,11 +452,11 @@ def dhcp_lease_raw(iface: str, mac_str: str, timeout: float = 8.0) -> dict[str, 
         return eth + bytes(ip_hdr) + udp + payload
 
     sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0003))
-    sock.bind((iface, 0))
-    sock.settimeout(1.5)
-    offer: dict[str, Any] | None = None
-    deadline = time.monotonic() + timeout
     try:
+        sock.bind((safe_iface, 0))
+        sock.settimeout(1.5)
+        offer: dict[str, Any] | None = None
+        deadline = time.monotonic() + timeout
         sock.send(build(1))
         while time.monotonic() < deadline:
             try:
@@ -358,42 +471,19 @@ def dhcp_lease_raw(iface: str, mac_str: str, timeout: float = 8.0) -> dict[str, 
             if frame[23] != 17:
                 continue
             ihl = (frame[14] & 0x0F) * 4
+            if len(frame) < 14 + ihl + 8:
+                continue
             sport, dport = struct.unpack_from("!HH", frame, 14 + ihl)
             if sport != 67 or dport != 68:
                 continue
-            dhcp = frame[14 + ihl + 8 :]
-            if len(dhcp) < 240 or struct.unpack_from("!I", dhcp, 4)[0] != xid:
-                continue
-            yiaddr = socket.inet_ntoa(dhcp[16:20])
-            siaddr = socket.inet_ntoa(dhcp[20:24])
             src_ip = socket.inet_ntoa(frame[26:30])
-            opts: dict[int, bytes] = {}
-            idx = 240
-            while idx < len(dhcp):
-                code = dhcp[idx]
-                if code == 255:
-                    break
-                if code == 0:
-                    idx += 1
-                    continue
-                length = dhcp[idx + 1]
-                opts[code] = dhcp[idx + 2 : idx + 2 + length]
-                idx += 2 + length
-            mtype = opts.get(53, b"\x00")[0]
-            mask = socket.inet_ntoa(opts[1]) if 1 in opts else "255.255.255.0"
-            router = socket.inet_ntoa(opts[3][:4]) if 3 in opts else (siaddr if siaddr != "0.0.0.0" else src_ip)
-            srv = socket.inet_ntoa(opts[54]) if 54 in opts else src_ip
-            prefix = ipaddress.IPv4Network(f"0.0.0.0/{mask}").prefixlen
-            lease_info = {
-                "ip": yiaddr,
-                "mask": mask,
-                "prefix": prefix,
-                "camera_ip": router,
-                "dhcp_server": srv,
-            }
+            parsed = parse_dhcp_packet(frame[14 + ihl + 8 :], xid=xid, src_ip=src_ip)
+            if parsed is None:
+                continue
+            mtype, lease_info = parsed
             if mtype == 2 and not offer:
                 offer = lease_info
-                sock.send(build(3, yiaddr, srv))
+                sock.send(build(3, lease_info["ip"], lease_info["dhcp_server"]))
                 sock.settimeout(1.2)
             elif mtype == 5:
                 return lease_info
@@ -402,22 +492,29 @@ def dhcp_lease_raw(iface: str, mac_str: str, timeout: float = 8.0) -> dict[str, 
 
     if offer:
         return offer
-    raise TimeoutError(f"No DHCP offer received on {iface} within {timeout:.1f}s")
+    raise DeviceTimeoutError(
+        f"No DHCP offer received on {safe_iface} within {timeout:.1f}s",
+        code="WIFI_DHCP_TIMEOUT",
+        category="wifi",
+        details={"iface": safe_iface, "timeout": timeout},
+    )
 
 
 def _require_root() -> None:
     if os.geteuid() != 0:
-        raise PermissionError(
-            "Creating/managing a virtual Wi-Fi interface requires root privileges (run with sudo)."
+        raise BridgePermissionError(
+            "Creating/managing a virtual Wi-Fi interface requires root privileges (run with sudo).",
+            code="PRIVILEGE_REQUIRED",
         )
 
 
 def ensure_nm_unmanaged(iface: str) -> Path:
     """Ensure NetworkManager ignores ``iface`` at runtime without touching permanent config."""
+    safe_iface = validate_iface_name(iface)
     _require_root()
     NM_RUNTIME_CONF_DIR.mkdir(parents=True, exist_ok=True)
-    conf_path = NM_RUNTIME_CONF_DIR / f"99-unmanaged-{iface}.conf"
-    conf_path.write_text(f"[keyfile]\nunmanaged-devices=interface-name:{iface}\n")
+    conf_path = NM_RUNTIME_CONF_DIR / f"99-unmanaged-{safe_iface}.conf"
+    conf_path.write_text(f"[keyfile]\nunmanaged-devices=interface-name:{safe_iface}\n", encoding="utf-8")
     _run(["nmcli", "general", "reload", "conf"], check=False)
     return conf_path
 
@@ -447,19 +544,27 @@ def wifi_up(
     freq_mhz: int | None = None,
 ) -> dict[str, Any]:
     """Bring up a secondary virtual Wi-Fi interface and connect to the camera AP."""
-    state = get_iface_state(iface)
+    safe_iface = validate_iface_name(iface)
+    clean_bssid = validate_bssid(bssid)
+    clean_freq = validate_freq_mhz(freq_mhz)
+
+    state = get_iface_state(safe_iface)
     if state.get("connected") and state.get("ip") and (ssid is None or state.get("ssid") == ssid):
         return {**state, "reused": True}
 
     _require_root()
     ok, msg = check_dual_sta_support()
     if not ok:
-        raise RuntimeError(f"Adapter cannot keep internet while bridging: {msg}")
+        raise WifiBridgeError(
+            f"Adapter cannot keep internet while bridging: {msg}",
+            code="WIFI_NO_DUAL_STA",
+            remediation="Use a dual-STA capable Wi-Fi adapter, a secondary USB Wi-Fi dongle, or connect over home LAN.",
+        )
 
     primary = get_primary_wifi_info()
 
     # Resolve target AP if not fully specified
-    if not ssid or not freq_mhz or not bssid:
+    if not ssid or not clean_freq or not clean_bssid:
         nets = scan_wifi(open_only=True, rescan=True)
         target: WifiNetwork | None = None
         if ssid:
@@ -475,44 +580,51 @@ def wifi_up(
             if not target and nets:
                 target = nets[0]
         if not target:
-            raise RuntimeError(
-                f"Could not find open camera AP{f' {ssid!r}' if ssid else ''} in nearby Wi-Fi scan."
+            raise WifiBridgeError(
+                f"Could not find open camera AP{f' {ssid!r}' if ssid else ''} in nearby Wi-Fi scan.",
+                code="WIFI_ASSOC_FAILED",
+                remediation="Ensure the camera is powered on in open AP mode or pass --ssid explicitly.",
             )
         ssid = target.ssid
-        bssid = bssid or target.bssid
-        freq_mhz = freq_mhz or target.freq_mhz
+        clean_bssid = clean_bssid or target.bssid
+        clean_freq = clean_freq or target.freq_mhz
 
-    ensure_nm_unmanaged(iface)
+    ensure_nm_unmanaged(safe_iface)
 
-    if not Path(f"/sys/class/net/{iface}").exists():
+    net_dir = Path("/sys/class/net") / safe_iface
+    if not net_dir.exists():
         cam_mac = derive_local_mac(primary["mac"])
-        _run(["iw", "phy", primary["phy"], "interface", "add", iface, "type", "managed", "addr", cam_mac])
+        _run(["iw", "phy", primary["phy"], "interface", "add", safe_iface, "type", "managed", "addr", cam_mac])
         time.sleep(0.5)
     else:
-        cam_mac = Path(f"/sys/class/net/{iface}/address").read_text().strip()
-        _run(["iw", "dev", iface, "disconnect"], check=False)
+        cam_mac = (net_dir / "address").read_text(encoding="utf-8").strip()
+        _run(["iw", "dev", safe_iface, "disconnect"], check=False)
 
-    _run(["ip", "link", "set", iface, "up"])
-    connect_cmd = ["iw", "dev", iface, "connect", "-w", ssid]
-    if freq_mhz:
-        connect_cmd.append(str(freq_mhz))
-    if bssid:
-        connect_cmd.append(bssid)
+    _run(["ip", "link", "set", safe_iface, "up"])
+    connect_cmd = ["iw", "dev", safe_iface, "connect", "-w", ssid]
+    if clean_freq:
+        connect_cmd.append(str(clean_freq))
+    if clean_bssid:
+        connect_cmd.append(clean_bssid)
     connected = False
     last_out = ""
     for _attempt in range(3):
         res = _run(connect_cmd, check=False)
         last_out = (res.stderr or res.stdout).strip()
-        if get_iface_state(iface).get("connected"):
+        if get_iface_state(safe_iface).get("connected"):
             connected = True
             break
         time.sleep(0.8)
     if not connected:
-        raise RuntimeError(f"Failed to associate {iface} with {ssid}: {last_out or 'timed out'}")
+        raise WifiBridgeError(
+            f"Failed to associate {safe_iface} with {ssid}: {last_out or 'timed out'}",
+            code="WIFI_ASSOC_FAILED",
+            details={"iface": safe_iface, "ssid": ssid},
+        )
 
     used_dhcp = True
     try:
-        lease = dhcp_lease_raw(iface, cam_mac, timeout=6.0)
+        lease = dhcp_lease_raw(safe_iface, cam_mac, timeout=6.0)
         ip_addr = lease["ip"]
         prefix = lease["prefix"]
         cam_gateway = lease["camera_ip"]
@@ -522,14 +634,14 @@ def wifi_up(
         prefix = 24
         cam_gateway = "192.168.238.1"
 
-    overlaps = _subnet_overlaps_other_ifaces(iface, ip_addr, prefix)
-    _run(["ip", "-4", "addr", "flush", "dev", iface], check=False)
-    addr_cmd = ["ip", "addr", "add", f"{ip_addr}/{prefix}", "dev", iface]
+    overlaps = _subnet_overlaps_other_ifaces(safe_iface, ip_addr, prefix)
+    _run(["ip", "-4", "addr", "flush", "dev", safe_iface], check=False)
+    addr_cmd = ["ip", "addr", "add", f"{ip_addr}/{prefix}", "dev", safe_iface]
     if overlaps:
         addr_cmd.append("noprefixroute")
     _run(addr_cmd)
 
-    final_state = get_iface_state(iface)
+    final_state = get_iface_state(safe_iface)
     final_state["camera_ip"] = cam_gateway
     final_state["dhcp"] = used_dhcp
     final_state["primary_iface"] = primary["iface"]
@@ -541,32 +653,31 @@ def wifi_up(
 
 def wifi_down(iface: str = "wlan_cam") -> dict[str, Any]:
     """Tear down the virtual camera Wi-Fi interface and runtime NM rule."""
+    safe_iface = validate_iface_name(iface)
     _require_root()
     removed_iface = False
-    if Path(f"/sys/class/net/{iface}").exists():
-        _run(["iw", "dev", iface, "disconnect"], check=False)
-        _run(["ip", "link", "set", iface, "down"], check=False)
-        _run(["iw", "dev", iface, "del"], check=False)
+    if (Path("/sys/class/net") / safe_iface).exists():
+        _run(["iw", "dev", safe_iface, "disconnect"], check=False)
+        _run(["ip", "link", "set", safe_iface, "down"], check=False)
+        _run(["iw", "dev", safe_iface, "del"], check=False)
         removed_iface = True
 
-    conf_path = NM_RUNTIME_CONF_DIR / f"99-unmanaged-{iface}.conf"
+    conf_path = NM_RUNTIME_CONF_DIR / f"99-unmanaged-{safe_iface}.conf"
     removed_conf = False
     if conf_path.exists():
         conf_path.unlink()
         removed_conf = True
         _run(["nmcli", "general", "reload", "conf"], check=False)
 
-    return {"iface": iface, "removed_iface": removed_iface, "removed_nm_conf": removed_conf}
+    return {"iface": safe_iface, "removed_iface": removed_iface, "removed_nm_conf": removed_conf}
 
 
 def get_lan_broadcast_targets() -> list[dict[str, str]]:
-    """Return active non-loopback, non-container IPv4 interfaces and subnet broadcast addresses.
-
-    Useful for zero-config LAN auto-discovery of cameras that have already joined
-    a home router (e.g. ``wlp9s0f0`` -> ``192.168.1.255``) as well as any active
-    virtual camera bridge interface (``wlan_cam`` -> ``192.168.238.1``).
-    """
-    out = _run(["ip", "-4", "-o", "addr", "show", "scope", "global"], check=False).stdout
+    """Return active non-loopback, non-container IPv4 interfaces and subnet broadcast addresses."""
+    try:
+        out = _run(["ip", "-4", "-o", "addr", "show", "scope", "global"], check=False).stdout
+    except WifiBridgeError:
+        return []
     targets: list[dict[str, str]] = []
     skip_prefixes = ("docker", "br-", "veth", "virbr", "tailscale", "wg", "tun", "podman", "cni")
     for line in out.splitlines():
@@ -586,12 +697,15 @@ def get_lan_broadcast_targets() -> list[dict[str, str]]:
         net = iface_ip.network
         if net.prefixlen >= 31:
             continue
+        first_host = next(net.hosts(), None)
+        if first_host is None:
+            continue
         targets.append(
             {
                 "iface": iface,
                 "ip": str(iface_ip.ip),
                 "broadcast": str(net.broadcast_address),
-                "gateway_guess": str(next(net.hosts())),
+                "gateway_guess": str(first_host),
                 "network": str(net),
             }
         )
@@ -614,4 +728,3 @@ def get_host_lan_ip() -> str:
             s.close()
     except OSError:
         return "127.0.0.1"
-

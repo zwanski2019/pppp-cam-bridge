@@ -36,6 +36,15 @@ class QrTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             encode_qr_matrix("X" * 100)
 
+    def test_invalid_render_dimensions_and_empty_payload(self) -> None:
+        self.assertEqual(len(encode_qr_matrix("")), 21)
+        with self.assertRaises(ValueError):
+            render_qr_svg("OK", module_size=0)
+        with self.assertRaises(ValueError):
+            render_qr_svg("OK", border=-1)
+        with self.assertRaises(ValueError):
+            render_qr_terminal("OK", border=-1)
+
     def test_zbarimg_roundtrip_if_available(self) -> None:
         if not shutil.which("zbarimg"):
             self.skipTest("zbarimg not installed")

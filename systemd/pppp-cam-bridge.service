@@ -6,10 +6,16 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=/opt/pppp-cam-bridge
+# Store optional credentials (e.g. PPPP_CAM_PASSWORD=...) in a 0600 file:
+# EnvironmentFile=-/etc/pppp-cam-bridge.env
 ExecStart=/usr/bin/python3 -m pppp_cam_bridge serve --host 127.0.0.1 --port 4000 --camera-ip auto --media-dir /var/lib/pppp-cam-bridge
 Restart=on-failure
 RestartSec=3
 AmbientCapabilities=CAP_NET_RAW
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/pppp-cam-bridge
 
 [Install]
 WantedBy=multi-user.target

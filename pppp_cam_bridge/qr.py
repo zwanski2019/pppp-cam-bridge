@@ -318,6 +318,10 @@ def encode_qr_matrix(text: str) -> list[list[int]]:
 
 def render_qr_svg(text: str, module_size: int = 8, border: int = 4) -> str:
     """Render ``text`` as a crisp, self-contained SVG QR code."""
+    if module_size < 1:
+        raise ValueError(f"module_size must be >= 1, got {module_size}")
+    if border < 0:
+        raise ValueError(f"border must be >= 0, got {border}")
     mat = encode_qr_matrix(text)
     n = len(mat)
     dim = (n + 2 * border) * module_size
@@ -340,6 +344,8 @@ def render_qr_svg(text: str, module_size: int = 8, border: int = 4) -> str:
 
 def render_qr_terminal(text: str, border: int = 2) -> str:
     """Render ``text`` as compact Unicode half-block terminal art."""
+    if border < 0:
+        raise ValueError(f"border must be >= 0, got {border}")
     mat = encode_qr_matrix(text)
     n = len(mat)
     padded: list[list[int]] = [[0] * (n + 2 * border) for _ in range(border)]

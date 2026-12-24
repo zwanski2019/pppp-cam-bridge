@@ -39,6 +39,9 @@ class AudioCodecTests(unittest.TestCase):
         raw = bytes(range(16))
         self.assertEqual(decode_g711(raw, "alaw"), decode_alaw(raw))
         self.assertEqual(decode_g711(raw, "ulaw"), decode_ulaw(raw))
+        self.assertEqual(decode_g711(raw, "ULAW"), decode_ulaw(raw))
+        with self.assertRaises(ValueError):
+            decode_g711(raw, "opus")
 
     def test_streaming_wav_header(self) -> None:
         hdr = build_streaming_wav_header(sample_rate=8000, channels=1, bits_per_sample=16)
@@ -49,6 +52,12 @@ class AudioCodecTests(unittest.TestCase):
         self.assertEqual(hdr[36:40], b"data")
         audio_fmt, channels, rate, byte_rate, block_align, bps = struct.unpack_from("<HHIIHH", hdr, 20)
         self.assertEqual((audio_fmt, channels, rate, byte_rate, block_align, bps), (1, 1, 8000, 16000, 2, 16))
+        with self.assertRaises(ValueError):
+            build_streaming_wav_header(sample_rate=0)
+        with self.assertRaises(ValueError):
+            build_streaming_wav_header(channels=3)
+        with self.assertRaises(ValueError):
+            build_streaming_wav_header(bits_per_sample=12)
 
 
 if __name__ == "__main__":
